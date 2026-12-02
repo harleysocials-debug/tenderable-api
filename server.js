@@ -272,7 +272,7 @@ app.post('/auth/register', async (req, res) => {
             [id, name, pinHash, role, company || '', categories || [], status]
         );
         if (!isAdmin) {
-            return res.json({ pending: true, message: 'Account created! Waiting for Harley to approve your account.' });
+            return res.json({ pending: true, message: 'Account created! Waiting for an admin to approve your account.' });
         }
         res.json({ id, name, role, company: company || '', categories: categories || [], isAdmin: true });
     } catch (err) {
@@ -298,7 +298,7 @@ app.post('/auth/login', async (req, res) => {
             return res.status(403).json({ error: 'Your account is awaiting approval from an admin.' });
         }
         if (user.status === 'rejected') {
-            return res.status(403).json({ error: 'Your account request was not approved. Please contact Harley.' });
+            return res.status(403).json({ error: 'Your account request was not approved. Please contact an admin.' });
         }
 
         const isAdmin = isAdminName(user.name);
