@@ -6,6 +6,9 @@ const compression = require('compression');
 const { createBlobs } = require('./blobs');
 
 const app = express();
+// Master/admin accounts (lower-case names)
+const ADMIN_NAMES = ['harley killingsworth', 'adam nicholls'];
+const isAdminName = n => ADMIN_NAMES.includes(String(n || '').trim().toLowerCase());
 app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 
@@ -262,7 +265,7 @@ app.post('/auth/register', async (req, res) => {
         const id = 'user-' + Date.now();
         const pinHash = await bcrypt.hash(pin, 10);
         // Harley is auto-approved admin
-        const isAdmin = name.toLowerCase() === 'harley killingsworth';
+        const isAdmin = name.trim().toLowerCase() === 'harley killingsworth'; // only Harley skips approval
         const status = isAdmin ? 'approved' : 'pending';
         await pool.query(
             'INSERT INTO users (id, name, pin_hash, role, company, categories, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
@@ -292,13 +295,13 @@ app.post('/auth/login', async (req, res) => {
         if (!valid) return res.status(401).json({ error: 'Incorrect PIN' });
 
         if (user.status === 'pending') {
-            return res.status(403).json({ error: 'Your account is awaiting approval from Harley Killingsworth.' });
+            return res.status(403).json({ error: 'Your account is awaiting approval from an admin.' });
         }
         if (user.status === 'rejected') {
             return res.status(403).json({ error: 'Your account request was not approved. Please contact Harley.' });
         }
 
-        const isAdmin = user.name.toLowerCase() === 'harley killingsworth';
+        const isAdmin = isAdminName(user.name);
         res.json({
             id: user.id,
             name: user.name,
@@ -377,9 +380,11 @@ app.post('/admin/reject/:userId', async (req, res) => {
 // Reset a user's PIN (admin only — the admin's own PIN must be supplied)
 app.post('/admin/users/:userId/pin', async (req, res) => {
     try {
-        const { adminPin, pin } = req.body || {};
+        const { adminPin, pin, adminName } = req.body || {};
         if (!/^\d{4,6}$/.test(String(pin || ''))) return res.status(400).json({ error: 'PIN must be 4–6 digits' });
-        const admin = await pool.query("SELECT pin_hash FROM users WHERE LOWER(name) = 'harley killingsworth' AND status = 'approved' LIMIT 1");
+        const who = String(adminName || 'harley killingsworth').trim().toLowerCase();
+        if (!isAdminName(who)) return res.status(403).json({ error: 'Only an admin can reset PINs' });
+        const admin = await pool.query("SELECT pin_hash FROM users WHERE LOWER(name) = $1 AND status = 'approved' LIMIT 1", [who]);
         if (!admin.rows[0] || !(await bcrypt.compare(String(adminPin || ''), admin.rows[0].pin_hash))) {
             return res.status(403).json({ error: 'Your admin PIN is incorrect' });
         }
