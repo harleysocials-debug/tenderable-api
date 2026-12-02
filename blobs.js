@@ -168,7 +168,7 @@ function createBlobs(pool) {
                 let thumb = thumbCache.get(key);
                 if (!thumb) {
                     try {
-                        thumb = await sharp(buf).rotate().resize({ width: w, withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer();
+                        thumb = await sharp(buf).rotate().resize({ width: w, withoutEnlargement: true }).flatten({ background: '#ffffff' }).jpeg({ quality: 72 }).toBuffer(); // transparent PNGs get a white background, not black
                         thumbCache.set(key, thumb);
                         if (thumbCache.size > THUMB_CACHE_MAX) thumbCache.delete(thumbCache.keys().next().value);
                     } catch (e) { thumb = null; }
