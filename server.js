@@ -428,6 +428,36 @@ app.get('/developments', async (req, res) => {
     }
 });
 
+// ── PANTONE DROPDOWN LIST ────────────────────────────────────────
+// Pantones offered in the product dropdown. Kept separately from the
+// products themselves; started empty on 2 Dec 2026 and grows as Pantones are saved.
+async function ensurePantoneTable() {
+    await pool.query(`CREATE TABLE IF NOT EXISTS pantone_options (
+        name TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT NOW()
+    )`);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS pantone_options_lower ON pantone_options (lower(name))`);
+}
+async function rememberPantones(products) {
+    if (!Array.isArray(products)) return;
+    for (const p of products) {
+        const name = (p && typeof p.pantone === 'string') ? p.pantone.trim() : '';
+        if (!name) continue;
+        await pool.query(
+            `INSERT INTO pantone_options (name) VALUES ($1) ON CONFLICT (lower(name)) DO NOTHING`, [name]
+        ).catch(e => console.error('pantone save error:', e.message));
+    }
+}
+app.get('/pantones', async (req, res) => {
+    try {
+        const r = await pool.query('SELECT name FROM pantone_options ORDER BY lower(name)');
+        res.json({ pantones: r.rows.map(x => x.name) });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 app.post('/developments', async (req, res) => {
     try {
         const d = req.body;
@@ -445,6 +475,7 @@ app.post('/developments', async (req, res) => {
         // Re-fetch the newly created dev so formatDev normalises it correctly
         const newDev = await pool.query('SELECT * FROM developments WHERE id = $1', [id]);
         const formatted = newDev.rows[0] ? formatDev(newDev.rows[0]) : { id, ...d };
+        await rememberPantones(d.products);
         res.json({ success: true, development: formatted });
     } catch (err) {
         console.error(err);
@@ -485,12 +516,22 @@ app.put('/developments/:id', async (req, res) => {
         if (d.block !== undefined)              add('block', d.block);
 
         if (fields.length === 0) return res.json({ success: true });
+        let prevProducts = [];
+        if (d.products !== undefined) {
+            const prev = await pool.query('SELECT products FROM developments WHERE id=$1', [id]);
+            prevProducts = (prev.rows[0] && prev.rows[0].products) || [];
+        }
         fields.push(`edited_at=NOW()`);
         values.push(id);
         await pool.query(
             `UPDATE developments SET ${fields.join(', ')} WHERE id=$${idx}`,
             values
         );
+        if (d.products !== undefined) {
+            // only Pantones newly entered on this development join the dropdown list
+            const before = new Set((prevProducts || []).map(p => ((p && p.pantone) || '').trim().toLowerCase()));
+            await rememberPantones((d.products || []).filter(p => p && p.pantone && !before.has(p.pantone.trim().toLowerCase())));
+        }
         res.json({ success: true });
     } catch (err) {
         console.error(err);
@@ -1138,4 +1179,5 @@ app.listen(PORT, async () => {
   console.log(`Tenderable API running on port ${PORT}`);
   await ensureTables();
   await blobs.init().catch(e => console.error('blobs init error:', e.message));
+  await ensurePantoneTable().catch(e => console.error('pantone table error:', e.message));
 });
