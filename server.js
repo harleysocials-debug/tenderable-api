@@ -9,6 +9,18 @@ const app = express();
 // Master/admin accounts (lower-case names)
 const ADMIN_NAMES = ['harley killingsworth', 'adam nicholls'];
 const isAdminName = n => ADMIN_NAMES.includes(String(n || '').trim().toLowerCase());
+// Brand access: users.brands is a JSON list of brand names, or NULL for "all brands".
+const brandSquash = b => String(b || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+async function userAccess(req) {
+    const id = req.headers['x-user-id'];
+    if (!id) return { all: true };
+    const r = await pool.query('SELECT id, name, brands FROM users WHERE id=$1', [id]).catch(() => ({ rows: [] }));
+    const u = r.rows[0];
+    if (!u || isAdminName(u.name) || !Array.isArray(u.brands)) return { all: true, user: u };
+    return { all: false, user: u, set: new Set(u.brands.map(brandSquash)) };
+}
+const brandOk = (acc, brand) => acc.all || acc.set.has(brandSquash(brand));
+const sharesBrand = (a, b) => !Array.isArray(a) || !Array.isArray(b) || a.some(x => b.map(brandSquash).includes(brandSquash(x)));
 app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 
@@ -309,6 +321,7 @@ app.post('/auth/login', async (req, res) => {
             company: user.company,
             categories: user.categories || [],
             isAdmin: isAdmin,
+            brands: Array.isArray(user.brands) && !isAdmin ? user.brands : null,
             status: user.status
         });
     } catch (err) {
@@ -337,7 +350,7 @@ app.get('/suppliers', async (req, res) => {
 app.get('/admin/pending', async (req, res) => {
     try {
         const result = await pool.query(
-            "SELECT id, name, role, company, categories, status, created_at FROM users WHERE status = 'pending' ORDER BY created_at ASC"
+            "SELECT id, name, role, company, categories, status, created_at, brands FROM users WHERE status = 'pending' ORDER BY created_at ASC"
         );
         res.json({ users: result.rows });
     } catch (err) {
@@ -349,9 +362,12 @@ app.get('/admin/pending', async (req, res) => {
 app.get('/admin/users', async (req, res) => {
     try {
         const result = await pool.query(
-            "SELECT id, name, role, company, categories, status, created_at FROM users ORDER BY company ASC, created_at DESC"
+            "SELECT id, name, role, company, categories, status, created_at, brands FROM users ORDER BY company ASC, created_at DESC"
         );
-        res.json({ users: result.rows });
+        const acc = await userAccess(req);
+        let users = result.rows;
+        if (!acc.all) users = users.filter(u => u.id === acc.user.id || isAdminName(u.name) || sharesBrand(u.brands, acc.user.brands));
+        res.json({ users });
     } catch (err) {
         res.status(500).json({ error: 'Server error' });
     }
@@ -360,11 +376,25 @@ app.get('/admin/users', async (req, res) => {
 // Approve user
 app.post('/admin/approve/:userId', async (req, res) => {
     try {
-        await pool.query("UPDATE users SET status = 'approved' WHERE id = $1", [req.params.userId]);
+        const b = req.body && req.body.brands;
+        if (b === null || Array.isArray(b)) await pool.query("UPDATE users SET status = 'approved', brands = $2 WHERE id = $1", [req.params.userId, b === null ? null : JSON.stringify(b)]);
+        else await pool.query("UPDATE users SET status = 'approved' WHERE id = $1", [req.params.userId]);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: 'Server error' });
     }
+});
+
+// Set which brands a user can access (null = all brands). Admins only.
+app.put('/admin/users/:userId/brands', async (req, res) => {
+    try {
+        if (!isAdminName(req.headers['x-user-name'])) return res.status(403).json({ error: 'Only an admin can change brand access' });
+        const b = req.body && req.body.brands;
+        if (!(b === null || (Array.isArray(b) && b.length))) return res.status(400).json({ error: 'Pick at least one brand, or All brands' });
+        const r = await pool.query('UPDATE users SET brands = $2 WHERE id = $1', [req.params.userId, b === null ? null : JSON.stringify(b)]);
+        if (!r.rowCount) return res.status(404).json({ error: 'User not found' });
+        res.json({ success: true });
+    } catch (err) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // Reject user
@@ -445,7 +475,11 @@ app.get('/developments', async (req, res) => {
                 });
             });
         }
-        res.json({ developments: devs.map(d => formatDev(d)), devComments: comments });
+        const acc = await userAccess(req);
+        const visible = acc.all ? devs : devs.filter(d => brandOk(acc, d.brand));
+        const vis = new Set(visible.map(d => d.id));
+        Object.keys(comments).forEach(k => { if (!vis.has(k)) delete comments[k]; });
+        res.json({ developments: visible.map(d => formatDev(d)), devComments: comments });
     } catch (err) {
         console.error(err);
         res.status(500).json({ error: 'Server error' });
@@ -485,6 +519,8 @@ app.get('/pantones', async (req, res) => {
 app.post('/developments', async (req, res) => {
     try {
         const d = req.body;
+        const acc = await userAccess(req);
+        if (!brandOk(acc, d.brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
         const id = d.id || ('dev-' + Date.now());
         await pool.query(
             `INSERT INTO developments (id,brand,category,description,season_code,fabric,price_target,order_qty,lead_time_target,labelling_reqs,files,specs_files,products,created_by,created_at,stage,store_grade,department,supplier_allocation,theme,company,block)
@@ -511,6 +547,12 @@ app.put('/developments/:id', async (req, res) => {
     try {
         const d = req.body;
         const id = req.params.id;
+        const acc = await userAccess(req);
+        if (!acc.all) {
+            const cur = await pool.query('SELECT brand FROM developments WHERE id=$1', [id]);
+            if (cur.rows[0] && !brandOk(acc, cur.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
+            if (d.brand !== undefined && !brandOk(acc, d.brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
+        }
         const fields = [];
         const values = [];
         let idx = 1;
@@ -565,6 +607,8 @@ app.put('/developments/:id', async (req, res) => {
 
 app.delete('/developments/:id', async (req, res) => {
     try {
+        const acc = await userAccess(req);
+        if (!acc.all) { const cur = await pool.query('SELECT brand FROM developments WHERE id=$1', [req.params.id]); if (cur.rows[0] && !brandOk(acc, cur.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to that brand' }); }
         await pool.query('DELETE FROM developments WHERE id=$1', [req.params.id]);
         res.json({ success: true });
     } catch (err) {
@@ -622,6 +666,12 @@ app.post('/direct-messages', async (req, res) => {
         const { toUserId, toUserName, message } = req.body;
         const fromUserId = req.headers['x-user-id'];
         const fromUserName = req.headers['x-user-name'];
+        const acc = await userAccess(req);
+        if (!acc.all) {
+            const to = await pool.query('SELECT name, brands FROM users WHERE id=$1', [toUserId]);
+            const t = to.rows[0];
+            if (t && !isAdminName(t.name) && !sharesBrand(t.brands, acc.user.brands)) return res.status(403).json({ error: 'You can only message people who work on your brands' });
+        }
         const id = 'dm-' + Date.now();
         await pool.query(
             `INSERT INTO direct_messages (id,from_user_id,from_user_name,to_user_id,to_user_name,message,created_at)
@@ -737,7 +787,8 @@ app.get('/comp-shops', async (req, res) => {
             );
             result.push({ ...shop, thumbs: thumbs.rows.map(r => r.image_data) });
         }
-        res.json({ shops: result });
+        const acc = await userAccess(req);
+        res.json({ shops: acc.all ? result : result.filter(x => x.brand && brandOk(acc, x.brand)) });
     } catch(err){ res.status(500).json({ error: err.message }); }
 });
 
@@ -745,11 +796,13 @@ app.post('/comp-shops', async (req, res) => {
     try {
         const d = req.body;
         const company = req.headers['x-user-company'] || '';
+        const acc = await userAccess(req);
+        if (!acc.all && !(d.brand && brandOk(acc, d.brand))) return res.status(403).json({ error: 'Pick one of your brands for this trip' });
         const id = 'cs-' + Date.now();
         await pool.query(
-            `INSERT INTO comp_shops (id,name,trip_date,location,company,created_by,created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,NOW())`,
-            [id, d.name, d.tripDate||null, d.location||null, company, req.headers['x-user-id']]
+            `INSERT INTO comp_shops (id,name,trip_date,location,company,created_by,created_at,brand)
+             VALUES ($1,$2,$3,$4,$5,$6,NOW(),$7)`,
+            [id, d.name, d.tripDate||null, d.location||null, company, req.headers['x-user-id'], d.brand||null]
         );
         const r = await pool.query('SELECT * FROM comp_shops WHERE id=$1', [id]);
         res.json({ success: true, shop: r.rows[0] });
@@ -765,6 +818,7 @@ app.put('/comp-shops/:id', async (req, res) => {
         if (d.name !== undefined) { if (!String(d.name).trim()) return res.status(400).json({ error: 'Name required' }); add('name', String(d.name).trim()); }
         if (d.location !== undefined) add('location', d.location || null);
         if (d.tripDate !== undefined) add('trip_date', d.tripDate || null);
+        if (d.brand !== undefined) add('brand', d.brand || null);
         if (!fields.length) return res.json({ success: true });
         values.push(req.params.id);
         const r = await pool.query(`UPDATE comp_shops SET ${fields.join(',')} WHERE id=$${idx} RETURNING *`, values);
@@ -783,6 +837,7 @@ app.delete('/comp-shops/:id', async (req, res) => {
 
 app.get('/comp-shops/:id/images', async (req, res) => {
     try {
+        { const acc = await userAccess(req); if (!acc.all) { const t = await pool.query('SELECT brand FROM comp_shops WHERE id=$1', [req.params.id]); if (!t.rows[0] || !brandOk(acc, t.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to this trip' }); } }
         const r = await pool.query(
             'SELECT * FROM comp_shop_images WHERE shop_id=$1 ORDER BY sort_order ASC, created_at ASC',
             [req.params.id]
@@ -1207,6 +1262,8 @@ function formatMessage(m) {
 async function ensureTables(){
   try {
     await pool.query(`ALTER TABLE packs ADD COLUMN IF NOT EXISTS notes TEXT`).catch(function(){});
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS brands JSONB`).catch(e=>console.error('brands col', e.message));
+    await pool.query(`ALTER TABLE comp_shops ADD COLUMN IF NOT EXISTS brand VARCHAR(100)`).catch(e=>console.error('trip brand col', e.message));
     // Four stages only (2 Dec 2026): Inspiration/Not Placed -> Development, Range Plan/Signed Off -> Order Sent
     await pool.query(`
       UPDATE developments d SET products = sub.newp
