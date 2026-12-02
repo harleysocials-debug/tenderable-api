@@ -2,17 +2,23 @@ const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
+const compression = require('compression');
+const { createBlobs } = require('./blobs');
 
 const app = express();
+app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 
 // ── DATABASE ──────────────────────────────────────────────────────────────────
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: process.env.PGSSL === 'disable' ? false : { rejectUnauthorized: false }
 });
 
+const blobs = createBlobs(pool);
+
 // ── MIDDLEWARE ────────────────────────────────────────────────────────────────
+app.use(compression());
 app.use(cors({
     origin: '*',
     methods: ['GET','POST','PUT','DELETE','OPTIONS'],
@@ -20,6 +26,11 @@ app.use(cors({
 }));
 app.options('*', cors()); // handle preflight
 app.use(express.json({ limit: '50mb' })); // large limit for base64 images
+
+// Images: send links instead of base64 in responses, turn links back into data on save
+app.get('/blob/:hash', blobs.serveBlob);
+app.use(blobs.restoreRequests);
+app.use(blobs.slimResponses);
 
 // Health check
 app.get('/', (req, res) => res.json({ status: 'Tenderable API running' }));
@@ -1126,4 +1137,5 @@ async function ensureTables(){
 app.listen(PORT, async () => {
   console.log(`Tenderable API running on port ${PORT}`);
   await ensureTables();
+  await blobs.init().catch(e => console.error('blobs init error:', e.message));
 });
