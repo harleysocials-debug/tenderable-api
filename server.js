@@ -14,8 +14,11 @@ const brandSquash = b => String(b || '').toLowerCase().replace(/[^a-z0-9]/g, '')
 async function userAccess(req) {
     const id = req.headers['x-user-id'];
     if (!id) return { all: true };
-    const r = await pool.query('SELECT id, name, brands FROM users WHERE id=$1', [id]).catch(() => ({ rows: [] }));
+    const r = await pool.query('SELECT id, name, brands, role FROM users WHERE id=$1', [id]).catch(() => ({ rows: [] }));
     const u = r.rows[0];
+    const supplier = !!u && u.role === 'supplier';
+    // Suppliers are view-only and only ever see the brands they've been given
+    if (supplier) return { all: false, readOnly: true, user: u, set: new Set((Array.isArray(u.brands) ? u.brands : []).map(brandSquash)) };
     if (!u || isAdminName(u.name) || !Array.isArray(u.brands)) return { all: true, user: u };
     return { all: false, user: u, set: new Set(u.brands.map(brandSquash)) };
 }
@@ -377,8 +380,10 @@ app.get('/admin/users', async (req, res) => {
 app.post('/admin/approve/:userId', async (req, res) => {
     try {
         const b = req.body && req.body.brands;
+        const role = req.body && ['buyer', 'supplier'].includes(req.body.role) ? req.body.role : null;
         if (b === null || Array.isArray(b)) await pool.query("UPDATE users SET status = 'approved', brands = $2 WHERE id = $1", [req.params.userId, b === null ? null : JSON.stringify(b)]);
         else await pool.query("UPDATE users SET status = 'approved' WHERE id = $1", [req.params.userId]);
+        if (role) await pool.query('UPDATE users SET role = $2 WHERE id = $1', [req.params.userId, role]);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: 'Server error' });
@@ -391,8 +396,11 @@ app.put('/admin/users/:userId/brands', async (req, res) => {
         if (!isAdminName(req.headers['x-user-name'])) return res.status(403).json({ error: 'Only an admin can change brand access' });
         const b = req.body && req.body.brands;
         if (!(b === null || (Array.isArray(b) && b.length))) return res.status(400).json({ error: 'Pick at least one brand, or All brands' });
+        const role = req.body && ['buyer', 'supplier'].includes(req.body.role) ? req.body.role : null;
+        if (role === 'supplier' && b === null) return res.status(400).json({ error: 'Pick the brands this supplier can see' });
         const r = await pool.query('UPDATE users SET brands = $2 WHERE id = $1', [req.params.userId, b === null ? null : JSON.stringify(b)]);
         if (!r.rowCount) return res.status(404).json({ error: 'User not found' });
+        if (role) await pool.query('UPDATE users SET role = $2 WHERE id = $1', [req.params.userId, role]);
         res.json({ success: true });
     } catch (err) { res.status(500).json({ error: 'Server error' }); }
 });
@@ -520,6 +528,7 @@ app.post('/developments', async (req, res) => {
     try {
         const d = req.body;
         const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
         if (!brandOk(acc, d.brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
         const id = d.id || ('dev-' + Date.now());
         await pool.query(
@@ -548,6 +557,7 @@ app.put('/developments/:id', async (req, res) => {
         const d = req.body;
         const id = req.params.id;
         const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
         if (!acc.all) {
             const cur = await pool.query('SELECT brand FROM developments WHERE id=$1', [id]);
             if (cur.rows[0] && !brandOk(acc, cur.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
@@ -608,6 +618,7 @@ app.put('/developments/:id', async (req, res) => {
 app.delete('/developments/:id', async (req, res) => {
     try {
         const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
         if (!acc.all) { const cur = await pool.query('SELECT brand FROM developments WHERE id=$1', [req.params.id]); if (cur.rows[0] && !brandOk(acc, cur.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to that brand' }); }
         await pool.query('DELETE FROM developments WHERE id=$1', [req.params.id]);
         res.json({ success: true });
@@ -619,6 +630,7 @@ app.delete('/developments/:id', async (req, res) => {
 // Dev comments
 app.post('/developments/:id/comments', async (req, res) => {
     try {
+        { const acc = await userAccess(req); if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' }); }
         const body = req.body;
         const commentId = 'cmt-' + Date.now();
         const userName = req.headers['x-user-name'] || body.userName || body.author || 'Unknown';
@@ -788,7 +800,7 @@ app.get('/comp-shops', async (req, res) => {
             result.push({ ...shop, thumbs: thumbs.rows.map(r => r.image_data) });
         }
         const acc = await userAccess(req);
-        res.json({ shops: acc.all ? result : result.filter(x => x.brand && brandOk(acc, x.brand)) });
+        res.json({ shops: acc.readOnly ? [] : (acc.all ? result : result.filter(x => x.brand && brandOk(acc, x.brand))) });
     } catch(err){ res.status(500).json({ error: err.message }); }
 });
 
@@ -797,6 +809,7 @@ app.post('/comp-shops', async (req, res) => {
         const d = req.body;
         const company = req.headers['x-user-company'] || '';
         const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
         if (!acc.all && !(d.brand && brandOk(acc, d.brand))) return res.status(403).json({ error: 'Pick one of your brands for this trip' });
         const id = 'cs-' + Date.now();
         await pool.query(
