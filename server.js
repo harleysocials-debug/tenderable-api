@@ -1182,9 +1182,9 @@ function formatMessage(m) {
 async function ensureTables(){
   try {
     await pool.query(`ALTER TABLE packs ADD COLUMN IF NOT EXISTS notes TEXT`).catch(function(){});
-    // One brand spelling: Evans / EVANS / Evan’s -> Evan's
+    // One brand spelling: Evan's / EVANS / Evan’s -> Evans
     for (const t of ['developments','tenders','packs']) {
-        await pool.query(`UPDATE ${t} SET brand='Evan''s' WHERE lower(regexp_replace(brand,'[^A-Za-z]','','g'))='evans' AND brand<>'Evan''s'`).then(r=>{ if(r.rowCount) console.log('Brand tidy:',t,r.rowCount); }).catch(e=>console.error('brand tidy',t,e.message));
+        await pool.query(`UPDATE ${t} SET brand='Evans' WHERE lower(regexp_replace(brand,'[^A-Za-z]','','g'))='evans' AND brand<>'Evans'`).then(r=>{ if(r.rowCount) console.log('Brand tidy:',t,r.rowCount); }).catch(e=>console.error('brand tidy',t,e.message));
     }
     await pool.query(`ALTER TABLE packs ADD COLUMN IF NOT EXISTS attachments JSONB DEFAULT '[]'`).catch(function(){});
     await pool.query(`CREATE TABLE IF NOT EXISTS suppliers (
