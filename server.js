@@ -374,6 +374,25 @@ app.post('/admin/reject/:userId', async (req, res) => {
     }
 });
 
+// Reset a user's PIN (admin only — the admin's own PIN must be supplied)
+app.post('/admin/users/:userId/pin', async (req, res) => {
+    try {
+        const { adminPin, pin } = req.body || {};
+        if (!/^\d{4,6}$/.test(String(pin || ''))) return res.status(400).json({ error: 'PIN must be 4–6 digits' });
+        const admin = await pool.query("SELECT pin_hash FROM users WHERE LOWER(name) = 'harley killingsworth' AND status = 'approved' LIMIT 1");
+        if (!admin.rows[0] || !(await bcrypt.compare(String(adminPin || ''), admin.rows[0].pin_hash))) {
+            return res.status(403).json({ error: 'Your admin PIN is incorrect' });
+        }
+        const pinHash = await bcrypt.hash(String(pin), 10);
+        const r = await pool.query('UPDATE users SET pin_hash = $1 WHERE id = $2', [pinHash, req.params.userId]);
+        if (!r.rowCount) return res.status(404).json({ error: 'User not found' });
+        res.json({ success: true });
+    } catch (err) {
+        console.error('PIN reset error:', err);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
 // Delete user
 app.delete('/admin/users/:userId', async (req, res) => {
     try {
