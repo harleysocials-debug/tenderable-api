@@ -718,7 +718,10 @@ app.get('/comp-shops', async (req, res) => {
     try {
         const company = req.headers['x-user-company'] || '';
         const shops = await pool.query(
-            `SELECT cs.*, COUNT(ci.id) as image_count
+            `SELECT cs.*, COUNT(ci.id) as image_count, MAX(ci.created_at) as last_added,
+                    COUNT(ci.id) FILTER (WHERE ci.action_flag='supplier') as n_supplier,
+                    COUNT(ci.id) FILTER (WHERE ci.action_flag='designer') as n_designer,
+                    COUNT(ci.id) FILTER (WHERE ci.action_flag='inrange') as n_inrange
              FROM comp_shops cs
              LEFT JOIN comp_shop_images ci ON ci.shop_id = cs.id
              WHERE LOWER(cs.company)=LOWER($1)
@@ -749,6 +752,23 @@ app.post('/comp-shops', async (req, res) => {
             [id, d.name, d.tripDate||null, d.location||null, company, req.headers['x-user-id']]
         );
         const r = await pool.query('SELECT * FROM comp_shops WHERE id=$1', [id]);
+        res.json({ success: true, shop: r.rows[0] });
+    } catch(err){ res.status(500).json({ error: err.message }); }
+});
+
+// Edit a trip's name, location or date
+app.put('/comp-shops/:id', async (req, res) => {
+    try {
+        const d = req.body || {};
+        const fields = []; const values = []; let idx = 1;
+        const add = (col, val) => { fields.push(`${col}=$${idx++}`); values.push(val); };
+        if (d.name !== undefined) { if (!String(d.name).trim()) return res.status(400).json({ error: 'Name required' }); add('name', String(d.name).trim()); }
+        if (d.location !== undefined) add('location', d.location || null);
+        if (d.tripDate !== undefined) add('trip_date', d.tripDate || null);
+        if (!fields.length) return res.json({ success: true });
+        values.push(req.params.id);
+        const r = await pool.query(`UPDATE comp_shops SET ${fields.join(',')} WHERE id=$${idx} RETURNING *`, values);
+        if (!r.rowCount) return res.status(404).json({ error: 'Trip not found' });
         res.json({ success: true, shop: r.rows[0] });
     } catch(err){ res.status(500).json({ error: err.message }); }
 });
