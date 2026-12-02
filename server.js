@@ -406,9 +406,11 @@ app.put('/admin/users/:userId/brands', async (req, res) => {
 });
 
 // Reject user
+// Rejecting a sign-up request deletes it outright (never an approved account)
 app.post('/admin/reject/:userId', async (req, res) => {
     try {
-        await pool.query("UPDATE users SET status = 'rejected' WHERE id = $1", [req.params.userId]);
+        if (req.headers['x-user-name'] && !isAdminName(req.headers['x-user-name'])) return res.status(403).json({ error: 'Only an admin can reject requests' });
+        await pool.query("DELETE FROM users WHERE id = $1 AND status <> 'approved'", [req.params.userId]);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: 'Server error' });
@@ -1276,6 +1278,8 @@ async function ensureTables(){
   try {
     await pool.query(`ALTER TABLE packs ADD COLUMN IF NOT EXISTS notes TEXT`).catch(function(){});
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS brands JSONB`).catch(e=>console.error('brands col', e.message));
+    // Rejected requests used to be kept with status 'rejected'; they are now deleted
+    await pool.query(`DELETE FROM users WHERE status = 'rejected'`).then(r=>{ if(r.rowCount) console.log('Removed '+r.rowCount+' rejected sign-up request(s)'); }).catch(e=>console.error('rejected tidy', e.message));
     await pool.query(`ALTER TABLE comp_shops ADD COLUMN IF NOT EXISTS brand VARCHAR(100)`).catch(e=>console.error('trip brand col', e.message));
     // Four stages only (2 Dec 2026): Inspiration/Not Placed -> Development, Range Plan/Signed Off -> Order Sent
     await pool.query(`
