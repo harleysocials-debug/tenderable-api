@@ -1187,6 +1187,21 @@ function formatMessage(m) {
 async function ensureTables(){
   try {
     await pool.query(`ALTER TABLE packs ADD COLUMN IF NOT EXISTS notes TEXT`).catch(function(){});
+    // Four stages only (2 Dec 2026): Inspiration/Not Placed -> Development, Range Plan/Signed Off -> Order Sent
+    await pool.query(`
+      UPDATE developments d SET products = sub.newp
+      FROM (
+        SELECT id, jsonb_agg(
+          CASE WHEN jsonb_typeof(e) <> 'object' THEN e
+               WHEN COALESCE(e->>'stage','') IN ('', 'inspiration', 'dropped') THEN jsonb_set(e, '{stage}', '"development"')
+               WHEN e->>'stage' IN ('rangeplan', 'signedoff') THEN jsonb_set(e, '{stage}', '"ordersent"')
+               ELSE e END ORDER BY ord) AS newp
+        FROM developments, jsonb_array_elements(CASE WHEN jsonb_typeof(products)='array' THEN products ELSE '[]'::jsonb END) WITH ORDINALITY t(e, ord)
+        GROUP BY id
+      ) sub
+      WHERE d.id = sub.id AND d.products IS DISTINCT FROM sub.newp`).then(r=>{ if(r.rowCount) console.log('Stage tidy: developments', r.rowCount); }).catch(e=>console.error('stage tidy', e.message));
+    await pool.query(`UPDATE developments SET stage = CASE WHEN stage IN ('rangeplan','signedoff') THEN 'ordersent' ELSE 'development' END
+      WHERE stage IS NULL OR stage IN ('inspiration','dropped','rangeplan','signedoff')`).catch(e=>console.error('stage tidy dev', e.message));
     // One brand spelling: Evan's / EVANS / Evan’s -> Evans
     for (const t of ['developments','tenders','packs']) {
         await pool.query(`UPDATE ${t} SET brand='Evans' WHERE lower(regexp_replace(brand,'[^A-Za-z]','','g'))='evans' AND brand<>'Evans'`).then(r=>{ if(r.rowCount) console.log('Brand tidy:',t,r.rowCount); }).catch(e=>console.error('brand tidy',t,e.message));
