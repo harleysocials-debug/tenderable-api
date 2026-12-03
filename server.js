@@ -668,6 +668,8 @@ app.post('/briefs', async (req, res) => {
         const styles = (Array.isArray(d.styles) ? d.styles : []).slice(0, 500).map(x => {
             const o = { devId: String(x.devId || ''), name: String(x.name || ''), devName: String(x.devName || ''), season: String(x.season || ''),
                 dept: String(x.dept || ''), pantone: String(x.pantone || ''), image: (typeof x.image === 'string' && x.image.indexOf('data:') !== 0) ? x.image : null };
+            // Multipacks: pack size + a Pantone per item
+            const pk = +x.pack; if ([2, 3, 5].indexOf(pk) >= 0) { o.pack = pk; o.pantones = (Array.isArray(x.pantones) ? x.pantones : []).slice(0, pk).map(v => String(v == null ? '' : v).slice(0, 120)); }
             // Buyer briefs also keep the details shown in the Excel table
             if (kind === 'buyer') ['colour', 'stage', 'designer', 'block', 'fabric', 'lead', 'theme', 'retail', 'cost'].forEach(k => { if (x[k] != null && x[k] !== '') o[k] = s200(x[k]); });
             return o; });
