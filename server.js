@@ -448,6 +448,51 @@ app.delete('/admin/users/:userId', async (req, res) => {
     }
 });
 
+// ── GROUP CHATS ─────────────────────────────────────────────────────────────
+async function checkCanAdd(req, acc, ids) {
+    // People must share a brand with you (admins can add anyone), as with direct messages
+    const r = await pool.query("SELECT id, name, brands, status FROM users WHERE id = ANY($1)", [ids.map(String)]);
+    const ok = r.rows.filter(u => u.status === 'approved' && (acc.all || isAdminName(u.name) || sharesBrand(u.brands, acc.user.brands)));
+    return ok.map(u => ({ id: String(u.id), name: u.name }));
+}
+app.post('/chat-groups', async (req, res) => {
+    try {
+        const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
+        const me = { id: String(req.headers['x-user-id'] || ''), name: req.headers['x-user-name'] || '' };
+        if (!me.id) return res.status(401).json({ error: 'Sign in again' });
+        const ids = (Array.isArray(req.body.memberIds) ? req.body.memberIds : []).map(String).filter(x => x && x !== me.id).slice(0, 50);
+        const people = await checkCanAdd(req, acc, ids);
+        if (people.length < 2) return res.status(400).json({ error: 'A group needs at least two other people' });
+        const id = 'grp-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+        const name = String(req.body.name || '').trim().slice(0, 120);
+        await pool.query('INSERT INTO chat_groups (id, name, created_by_id, created_by_name) VALUES ($1,$2,$3,$4)', [id, name, me.id, me.name]);
+        for (const u of [me].concat(people)) await pool.query('INSERT INTO chat_group_members (group_id, user_id, user_name, last_read_at) VALUES ($1,$2,$3,NOW()) ON CONFLICT DO NOTHING', [id, u.id, u.name]);
+        res.json({ group: { id, name, createdByName: me.name, createdAt: new Date().toISOString(), lastReadAt: new Date().toISOString(), members: [me].concat(people) } });
+    } catch (err) { console.error('group create', err); res.status(500).json({ error: 'Server error' }); }
+});
+// Rename and/or add people (any member can)
+app.put('/chat-groups/:id', async (req, res) => {
+    try {
+        const acc = await userAccess(req); const me = String(req.headers['x-user-id'] || '');
+        const m = await pool.query('SELECT 1 FROM chat_group_members WHERE group_id=$1 AND user_id=$2', [req.params.id, me]);
+        if (!m.rowCount) return res.status(403).json({ error: 'You’re not in this group' });
+        if (typeof req.body.name === 'string') await pool.query('UPDATE chat_groups SET name=$2 WHERE id=$1', [req.params.id, req.body.name.trim().slice(0, 120)]);
+        const add = Array.isArray(req.body.addIds) ? await checkCanAdd(req, acc, req.body.addIds) : [];
+        for (const u of add) await pool.query('INSERT INTO chat_group_members (group_id, user_id, user_name) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [req.params.id, u.id, u.name]);
+        res.json({ success: true, added: add });
+    } catch (err) { res.status(500).json({ error: 'Server error' }); }
+});
+app.post('/chat-groups/:id/leave', async (req, res) => {
+    try {
+        const me = String(req.headers['x-user-id'] || '');
+        await pool.query('DELETE FROM chat_group_members WHERE group_id=$1 AND user_id=$2', [req.params.id, me]);
+        const left = await pool.query('SELECT COUNT(*)::int AS n FROM chat_group_members WHERE group_id=$1', [req.params.id]);
+        if (!left.rows[0].n) { await pool.query('DELETE FROM direct_messages WHERE group_id=$1', [req.params.id]); await pool.query('DELETE FROM chat_groups WHERE id=$1', [req.params.id]); }
+        res.json({ success: true });
+    } catch (err) { res.status(500).json({ error: 'Server error' }); }
+});
+
 // ── STYLE REACTIONS ─────────────────────────────────────────────────────────
 const REACTIONS = ['🔥', '😍', '👍', '💯', '👀', '🤔'];
 const styleKey = (name) => String(name || '').trim().toLowerCase().slice(0, 300);
@@ -774,11 +819,17 @@ app.get('/direct-messages', async (req, res) => {
         const userId = req.headers['x-user-id'];
         const result = await pool.query(
             `SELECT * FROM direct_messages
-             WHERE from_user_id=$1 OR to_user_id=$1
+             WHERE (group_id IS NULL AND (from_user_id=$1 OR to_user_id=$1))
+                OR group_id IN (SELECT group_id FROM chat_group_members WHERE user_id=$1)
              ORDER BY created_at ASC`,
             [userId]
         );
-        res.json({ messages: result.rows });
+        const gs = await pool.query(`SELECT g.id, g.name, g.created_by_name, g.created_at, m.last_read_at FROM chat_groups g JOIN chat_group_members m ON m.group_id=g.id AND m.user_id=$1`, [userId]);
+        const ids = gs.rows.map(g => g.id);
+        const mem = ids.length ? await pool.query('SELECT group_id, user_id, user_name FROM chat_group_members WHERE group_id = ANY($1) ORDER BY joined_at ASC', [ids]) : { rows: [] };
+        const groups = gs.rows.map(g => ({ id: g.id, name: g.name || '', createdByName: g.created_by_name, createdAt: g.created_at, lastReadAt: g.last_read_at,
+            members: mem.rows.filter(m => m.group_id === g.id).map(m => ({ id: m.user_id, name: m.user_name })) }));
+        res.json({ messages: result.rows, groups });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -786,16 +837,25 @@ app.get('/direct-messages', async (req, res) => {
 
 app.post('/direct-messages', async (req, res) => {
     try {
-        const { toUserId, toUserName, message } = req.body;
+        const { toUserId, toUserName, message, groupId } = req.body;
         const fromUserId = req.headers['x-user-id'];
         const fromUserName = req.headers['x-user-name'];
         const acc = await userAccess(req);
+        if (!String(message || '').trim()) return res.status(400).json({ error: 'Empty message' });
+        if (groupId) {
+            const m = await pool.query('SELECT 1 FROM chat_group_members WHERE group_id=$1 AND user_id=$2', [groupId, fromUserId]);
+            if (!m.rowCount) return res.status(403).json({ error: 'You’re not in this group' });
+            const gid = 'dm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+            await pool.query(`INSERT INTO direct_messages (id,from_user_id,from_user_name,to_user_id,to_user_name,message,created_at,group_id) VALUES ($1,$2,$3,NULL,NULL,$4,NOW(),$5)`, [gid, fromUserId, fromUserName, message, groupId]);
+            await pool.query('UPDATE chat_group_members SET last_read_at=NOW() WHERE group_id=$1 AND user_id=$2', [groupId, fromUserId]);
+            return res.json({ success: true, id: gid });
+        }
         if (!acc.all) {
             const to = await pool.query('SELECT name, brands FROM users WHERE id=$1', [toUserId]);
             const t = to.rows[0];
             if (t && !isAdminName(t.name) && !sharesBrand(t.brands, acc.user.brands)) return res.status(403).json({ error: 'You can only message people who work on your brands' });
         }
-        const id = 'dm-' + Date.now();
+        const id = 'dm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
         await pool.query(
             `INSERT INTO direct_messages (id,from_user_id,from_user_name,to_user_id,to_user_name,message,created_at)
              VALUES ($1,$2,$3,$4,$5,$6,NOW())`,
@@ -810,7 +870,11 @@ app.post('/direct-messages', async (req, res) => {
 app.put('/direct-messages/read', async (req, res) => {
     try {
         const userId = req.headers['x-user-id'];
-        const { fromUserId } = req.body;
+        const { fromUserId, groupId } = req.body;
+        if (groupId) {
+            await pool.query('UPDATE chat_group_members SET last_read_at=NOW() WHERE group_id=$1 AND user_id=$2', [groupId, userId]);
+            return res.json({ success: true });
+        }
         await pool.query(
             `UPDATE direct_messages SET read_at=NOW()
              WHERE to_user_id=$1 AND from_user_id=$2 AND read_at IS NULL`,
@@ -1417,6 +1481,13 @@ async function ensureTables(){
         id SERIAL PRIMARY KEY, dev_id VARCHAR(60) NOT NULL, style_key TEXT NOT NULL, emoji VARCHAR(16) NOT NULL,
         user_id VARCHAR(100), user_name VARCHAR(200) NOT NULL, created_at TIMESTAMP DEFAULT NOW(),
         UNIQUE (dev_id, style_key, user_name, emoji))`).catch(e=>console.error('reactions table', e.message));
+    // Group chats: messages live in direct_messages with a group_id; read state per member
+    await pool.query(`CREATE TABLE IF NOT EXISTS chat_groups (id VARCHAR(60) PRIMARY KEY, name VARCHAR(120), created_by_id VARCHAR(100), created_by_name VARCHAR(200), created_at TIMESTAMP DEFAULT NOW())`).catch(e=>console.error('chat_groups', e.message));
+    await pool.query(`CREATE TABLE IF NOT EXISTS chat_group_members (group_id VARCHAR(60) NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE, user_id VARCHAR(100) NOT NULL, user_name VARCHAR(200), last_read_at TIMESTAMP, joined_at TIMESTAMP DEFAULT NOW(), PRIMARY KEY (group_id, user_id))`).catch(e=>console.error('chat_group_members', e.message));
+    await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS group_id VARCHAR(60)`).catch(e=>console.error('dm group col', e.message));
+    await pool.query(`ALTER TABLE direct_messages ALTER COLUMN to_user_id DROP NOT NULL`).catch(()=>{});
+    await pool.query(`ALTER TABLE direct_messages ALTER COLUMN to_user_name DROP NOT NULL`).catch(()=>{});
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_dm_group ON direct_messages(group_id)`).catch(()=>{});
     // One-off clean-ups: each runs once ever, recorded in app_migrations
     await pool.query(`CREATE TABLE IF NOT EXISTS app_migrations (id VARCHAR(100) PRIMARY KEY, ran_at TIMESTAMP DEFAULT NOW(), note TEXT)`).catch(e=>console.error('migrations table', e.message));
     await runOnce('2026-12-03-erase-supplier-accounts', async (c) => {
