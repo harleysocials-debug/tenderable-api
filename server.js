@@ -1274,11 +1274,38 @@ function formatMessage(m) {
 
 // ── START ─────────────────────────────────────────────────────────────────────
 // Run critical table creation directly at startup
+// Run a clean-up exactly once, in a transaction, and record that it ran
+async function runOnce(id, fn) {
+    const c = await pool.connect();
+    try {
+        await c.query('BEGIN');
+        const claim = await c.query('INSERT INTO app_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING RETURNING id', [id]);
+        if (!claim.rowCount) { await c.query('ROLLBACK'); return; }
+        const note = await fn(c);
+        await c.query('UPDATE app_migrations SET note = $2 WHERE id = $1', [id, note || null]);
+        await c.query('COMMIT');
+    } catch (e) { await c.query('ROLLBACK').catch(() => {}); console.error('runOnce ' + id + ' failed:', e.message); }
+    finally { c.release(); }
+}
 async function ensureTables(){
   try {
     await pool.query(`ALTER TABLE packs ADD COLUMN IF NOT EXISTS notes TEXT`).catch(function(){});
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS brands JSONB`).catch(e=>console.error('brands col', e.message));
     // Rejected requests used to be kept with status 'rejected'; they are now deleted
+    // One-off clean-ups: each runs once ever, recorded in app_migrations
+    await pool.query(`CREATE TABLE IF NOT EXISTS app_migrations (id VARCHAR(100) PRIMARY KEY, ran_at TIMESTAMP DEFAULT NOW(), note TEXT)`).catch(e=>console.error('migrations table', e.message));
+    await runOnce('2026-12-03-erase-supplier-accounts', async (c) => {
+        // Supplier accounts are kept as a feature for later, but none should exist yet (asked 3 Dec 2026)
+        const sup = await c.query("SELECT id, name, company, status FROM users WHERE role = 'supplier'");
+        const ids = sup.rows.map(r => String(r.id));
+        if (ids.length) {
+            await c.query('DELETE FROM direct_messages WHERE from_user_id = ANY($1) OR to_user_id = ANY($1)', [ids]);
+            await c.query("DELETE FROM users WHERE role = 'supplier'");
+        }
+        const note = ids.length ? 'Erased ' + ids.length + ' supplier account(s): ' + sup.rows.map(r => r.name + (r.company ? ' (' + r.company + ')' : '') + ' [' + r.status + ']').join(', ') : 'No supplier accounts found';
+        console.log(note);
+        return note;
+    });
     await pool.query(`DELETE FROM users WHERE status = 'rejected'`).then(r=>{ if(r.rowCount) console.log('Removed '+r.rowCount+' rejected sign-up request(s)'); }).catch(e=>console.error('rejected tidy', e.message));
     await pool.query(`ALTER TABLE comp_shops ADD COLUMN IF NOT EXISTS brand VARCHAR(100)`).catch(e=>console.error('trip brand col', e.message));
     // Four stages only (2 Dec 2026): Inspiration/Not Placed -> Development, Range Plan/Signed Off -> Order Sent
