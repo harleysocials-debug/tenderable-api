@@ -954,9 +954,15 @@ app.get('/direct-messages', async (req, res) => {
         const gs = await pool.query(`SELECT g.id, g.name, g.created_by_name, g.created_at, m.last_read_at FROM chat_groups g JOIN chat_group_members m ON m.group_id=g.id AND m.user_id=$1`, [userId]);
         const ids = gs.rows.map(g => g.id);
         const mem = ids.length ? await pool.query('SELECT group_id, user_id, user_name FROM chat_group_members WHERE group_id = ANY($1) ORDER BY joined_at ASC', [ids]) : { rows: [] };
+        // Chats this person deleted: hide everything up to the moment they cleared it (theirs only)
+        const cl = await pool.query('SELECT convo_key, cleared_at FROM dm_cleared WHERE user_id=$1', [String(userId)]);
+        const cleared = {}; cl.rows.forEach(r => { cleared[r.convo_key] = new Date(r.cleared_at).getTime(); });
+        const keyOf = m => m.group_id ? 'g:' + m.group_id : String(String(m.from_user_id) === String(userId) ? m.to_user_id : m.from_user_id);
+        const messages = result.rows.filter(m => { const c = cleared[keyOf(m)]; return !c || new Date(m.created_at).getTime() > c; });
         const groups = gs.rows.map(g => ({ id: g.id, name: g.name || '', createdByName: g.created_by_name, createdAt: g.created_at, lastReadAt: g.last_read_at,
+            clearedAt: cleared['g:' + g.id] ? new Date(cleared['g:' + g.id]).toISOString() : null,
             members: mem.rows.filter(m => m.group_id === g.id).map(m => ({ id: m.user_id, name: m.user_name })) }));
-        res.json({ messages: result.rows, groups });
+        res.json({ messages, groups });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1028,6 +1034,22 @@ app.post('/direct-messages/:id/react', async (req, res) => {
         res.json({ success: true, reactions: rx });
     } catch (err) { await c.query('ROLLBACK').catch(() => {}); console.error('dm react', err); res.status(500).json({ error: 'Server error' }); }
     finally { c.release(); }
+});
+
+// Delete a chat from MY Messages only ({key}: other user's id, or 'g:<groupId>'). The other person keeps theirs;
+// anything sent after this shows up as a fresh chat.
+app.post('/direct-messages/clear', async (req, res) => {
+    try {
+        const userId = req.headers['x-user-id'], key = String((req.body || {}).key || '');
+        if (!userId || !key) return res.status(400).json({ error: 'Missing chat' });
+        if (key.indexOf('g:') === 0) {
+            const ok = await pool.query('SELECT 1 FROM chat_group_members WHERE group_id=$1 AND user_id=$2', [key.slice(2), userId]);
+            if (!ok.rowCount) return res.status(403).json({ error: 'Not your chat' });
+        }
+        await pool.query(`INSERT INTO dm_cleared (user_id, convo_key, cleared_at) VALUES ($1,$2,NOW())
+            ON CONFLICT (user_id, convo_key) DO UPDATE SET cleared_at=NOW()`, [String(userId), key]);
+        res.json({ success: true });
+    } catch (err) { console.error('dm clear', err); res.status(500).json({ error: 'Server error' }); }
 });
 
 app.put('/direct-messages/read', async (req, res) => {
@@ -1654,6 +1676,7 @@ async function ensureTables(){
     await pool.query(`ALTER TABLE direct_messages ALTER COLUMN to_user_id DROP NOT NULL`).catch(()=>{});
     await pool.query(`ALTER TABLE direct_messages ALTER COLUMN to_user_name DROP NOT NULL`).catch(()=>{});
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_dm_group ON direct_messages(group_id)`).catch(()=>{});
+    await pool.query(`CREATE TABLE IF NOT EXISTS dm_cleared (user_id VARCHAR(80) NOT NULL, convo_key VARCHAR(120) NOT NULL, cleared_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, convo_key))`).catch(e=>console.error('dm_cleared', e.message));
     // Message reactions + replies
     await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reactions JSONB DEFAULT '{}'`).catch(e=>console.error('dm reactions col', e.message));
     await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reply_to VARCHAR(80)`).catch(e=>console.error('dm reply col', e.message));
