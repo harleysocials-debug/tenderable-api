@@ -522,6 +522,120 @@ app.post('/reactions', async (req, res) => {
     } catch (err) { console.error('reaction toggle', err); res.status(500).json({ error: 'Server error' }); }
 });
 
+// ── STYLE IDS + VAULT ─────────────────────────────────────────────────────────
+// Every style has a permanent id (sid). A vaulted style stays in its development
+// with p.vault = {at, byId, byName, reason}; the app hides it from the range.
+const newSid = () => 'st-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+// Saving a development sends only its live styles. Keep ids stable and put back
+// any vaulted styles the save didn't include, so editing never loses the vault.
+function mergeProducts(prev, incoming) {
+    prev = Array.isArray(prev) ? prev.filter(p => p && typeof p === 'object') : [];
+    const used = new Set(), bySid = {};
+    prev.forEach(p => { if (p.sid) bySid[p.sid] = p; });
+    const sig = p => String(p.description || '').trim().toLowerCase() + '|' + (p.image || '');
+    const out = (Array.isArray(incoming) ? incoming : []).map(p => {
+        if (!p || typeof p !== 'object') return p;
+        const q = Object.assign({}, p);
+        let match = q.sid && bySid[q.sid] && !used.has(q.sid) ? bySid[q.sid] : null;
+        if (!match) { // older app versions don't send ids: match by name + photo, live styles first
+            const cands = prev.filter(x => x.sid && !used.has(x.sid) && sig(x) === sig(q));
+            match = cands.find(x => !x.vault) || cands[0] || null;
+        }
+        if (match) { q.sid = match.sid; used.add(match.sid); if (match.vault && q.vault === undefined) q.vault = match.vault; }
+        else q.sid = newSid();
+        if (q.vault === null) delete q.vault;
+        return q;
+    });
+    prev.forEach(p => { if (p.vault && p.sid && !used.has(p.sid)) out.push(p); });
+    return out;
+}
+const styleDesignerIs = (p, u) => !!u && ((p.designerId && String(p.designerId) === String(u.id)) || (p.designerName && String(p.designerName).trim().toLowerCase() === String(u.name || '').trim().toLowerCase()));
+// Change styles across developments in one transaction. fn(products, items for this dev, dev row) -> products
+async function editStyles(req, items, fn) {
+    const acc = await userAccess(req);
+    if (acc.readOnly) { const e = new Error('Your account is view-only'); e.code = 403; throw e; }
+    const byDev = {};
+    (Array.isArray(items) ? items : []).slice(0, 500).forEach(it => { if (it && it.devId && it.sid) (byDev[it.devId] = byDev[it.devId] || []).push(String(it.sid)); });
+    const c = await pool.connect(); let n = 0;
+    try {
+        await c.query('BEGIN');
+        for (const devId of Object.keys(byDev)) {
+            const r = await c.query('SELECT id, brand, products FROM developments WHERE id=$1 FOR UPDATE', [devId]);
+            const dev = r.rows[0]; if (!dev) continue;
+            if (dev.brand && !brandOk(acc, dev.brand)) { const e = new Error('You don’t have access to that brand'); e.code = 403; throw e; }
+            const before = JSON.stringify(dev.products || []);
+            const res2 = await fn((dev.products || []).slice(), byDev[devId], dev, c, acc);
+            if (JSON.stringify(res2.products) !== before) {
+                await c.query('UPDATE developments SET products=$1, edited_at=NOW() WHERE id=$2', [JSON.stringify(res2.products), devId]);
+                n += res2.n || 0;
+            }
+        }
+        await c.query('COMMIT'); return n;
+    } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+    finally { c.release(); }
+}
+const VAULT_REASONS = ['Not placed', 'Cost', 'Duplicate', 'Maybe next season'];
+// Vault or restore: {items:[{devId,sid}], vault:true|false, reason}
+app.post('/styles/vault', async (req, res) => {
+    try {
+        const d = req.body || {}, on = d.vault !== false;
+        const reason = VAULT_REASONS.indexOf(d.reason) >= 0 ? d.reason : '';
+        const stamp = { at: new Date().toISOString(), byId: req.headers['x-user-id'] || null, byName: req.headers['x-user-name'] || '', reason };
+        const n = await editStyles(req, d.items, (prods, sids) => {
+            let n = 0;
+            prods = prods.map(p => { if (!p || sids.indexOf(p.sid) < 0) return p; if (!!p.vault === on) return p; n++;
+                const q = Object.assign({}, p); if (on) q.vault = stamp; else delete q.vault; return q; });
+            return { products: prods, n };
+        });
+        res.json({ success: true, changed: n });
+    } catch (err) { if (err.code === 403) return res.status(403).json({ error: err.message }); console.error('vault', err); res.status(500).json({ error: 'Server error' }); }
+});
+// Delete vaulted styles forever (admins, or the style's own designer)
+app.post('/styles/delete', async (req, res) => {
+    try {
+        const who = req.headers['x-user-name'], admin = isAdminName(who);
+        let refused = 0;
+        const n = await editStyles(req, (req.body || {}).items, (prods, sids, dev, c, acc) => {
+            let n = 0;
+            prods = prods.filter(p => {
+                if (!p || sids.indexOf(p.sid) < 0) return true;
+                if (!p.vault) { refused++; return true; }          // only from the vault
+                if (!admin && !styleDesignerIs(p, acc.user)) { refused++; return true; }
+                n++; return false;
+            });
+            return { products: prods, n };
+        });
+        res.json({ success: true, deleted: n, refused });
+    } catch (err) { if (err.code === 403) return res.status(403).json({ error: err.message }); console.error('style delete', err); res.status(500).json({ error: 'Server error' }); }
+});
+// Restore a vaulted style into a different development: {devId, sid, toDevId}
+app.post('/styles/move', async (req, res) => {
+    try {
+        const d = req.body || {};
+        if (!d.devId || !d.sid || !d.toDevId || d.devId === d.toDevId) return res.status(400).json({ error: 'Pick a different development' });
+        const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
+        const c = await pool.connect();
+        try {
+            await c.query('BEGIN');
+            const r = await c.query('SELECT id, brand, products FROM developments WHERE id = ANY($1) ORDER BY id FOR UPDATE', [[d.devId, d.toDevId]]);
+            const from = r.rows.find(x => x.id === d.devId), to = r.rows.find(x => x.id === d.toDevId);
+            if (!from || !to) { await c.query('ROLLBACK'); return res.status(404).json({ error: 'Development not found' }); }
+            if ((from.brand && !brandOk(acc, from.brand)) || (to.brand && !brandOk(acc, to.brand))) { await c.query('ROLLBACK'); return res.status(403).json({ error: 'You don’t have access to that brand' }); }
+            const fp = from.products || [], i = fp.findIndex(p => p && p.sid === d.sid);
+            if (i < 0) { await c.query('ROLLBACK'); return res.status(404).json({ error: 'Style not found' }); }
+            const st = Object.assign({}, fp[i]); delete st.vault; st.stage = 'development';
+            fp.splice(i, 1);
+            const tp = (to.products || []).concat([st]);
+            await c.query('UPDATE developments SET products=$1, edited_at=NOW() WHERE id=$2', [JSON.stringify(fp), from.id]);
+            await c.query('UPDATE developments SET products=$1, edited_at=NOW() WHERE id=$2', [JSON.stringify(tp), to.id]);
+            await c.query('COMMIT');
+            res.json({ success: true });
+        } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+        finally { c.release(); }
+    } catch (err) { console.error('style move', err); res.status(500).json({ error: 'Server error' }); }
+});
+
 // ── SUPPLIER BRIEFS ───────────────────────────────────────────────────────────
 // A brief is a snapshot of styles (as they were when briefed); sends record each supplier it went to.
 const newId = (p) => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -694,6 +808,7 @@ app.post('/developments', async (req, res) => {
         if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
         if (!brandOk(acc, d.brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
         const id = d.id || ('dev-' + Date.now());
+        d.products = (d.products || []).map(p => (p && typeof p === 'object') ? Object.assign({}, p, { sid: p.sid || newSid() }) : p);
         await pool.query(
             `INSERT INTO developments (id,brand,category,description,season_code,fabric,price_target,order_qty,lead_time_target,labelling_reqs,files,specs_files,products,created_by,created_at,stage,store_grade,department,supplier_allocation,theme,company,block)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
@@ -742,7 +857,10 @@ app.put('/developments/:id', async (req, res) => {
         if (d.labellingReqs !== undefined)      add('labelling_reqs', d.labellingReqs);
         if (d.files !== undefined)              add('files', JSON.stringify(d.files||[]));
         if (d.specsFiles !== undefined)         add('specs_files', JSON.stringify(d.specsFiles||[]));
-        if (d.products !== undefined)           add('products', JSON.stringify(d.products||[]));
+        if (d.products !== undefined) {
+            const prevQ = await pool.query('SELECT products FROM developments WHERE id=$1', [id]);
+            add('products', JSON.stringify(mergeProducts((prevQ.rows[0] && prevQ.rows[0].products) || [], d.products || [])));
+        }
         if (d.stage !== undefined)              add('stage', d.stage);
         if (d.storeGrade !== undefined)         add('store_grade', d.storeGrade);
         if (d.department !== undefined)         add('department', d.department);
@@ -1500,6 +1618,18 @@ async function ensureTables(){
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_dm_group ON direct_messages(group_id)`).catch(()=>{});
     // One-off clean-ups: each runs once ever, recorded in app_migrations
     await pool.query(`CREATE TABLE IF NOT EXISTS app_migrations (id VARCHAR(100) PRIMARY KEY, ran_at TIMESTAMP DEFAULT NOW(), note TEXT)`).catch(e=>console.error('migrations table', e.message));
+    await runOnce('2026-12-03-style-ids', async (c) => {
+        const r = await c.query('SELECT id, products FROM developments');
+        let n = 0;
+        for (const row of r.rows) {
+            const prods = Array.isArray(row.products) ? row.products : [];
+            let changed = false;
+            const out = prods.map(p => { if (p && typeof p === 'object' && !p.sid) { changed = true; n++; return Object.assign({}, p, { sid: newSid() }); } return p; });
+            if (changed) await c.query('UPDATE developments SET products=$1 WHERE id=$2', [JSON.stringify(out), row.id]);
+        }
+        console.log('Style ids added to ' + n + ' styles');
+        return n + ' styles';
+    });
     await runOnce('2026-12-03-erase-supplier-accounts', async (c) => {
         // Supplier accounts are kept as a feature for later, but none should exist yet (asked 3 Dec 2026)
         const sup = await c.query("SELECT id, name, company, status FROM users WHERE role = 'supplier'");
