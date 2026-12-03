@@ -448,6 +448,86 @@ app.delete('/admin/users/:userId', async (req, res) => {
     }
 });
 
+// ── SUPPLIER BRIEFS ───────────────────────────────────────────────────────────
+// A brief is a snapshot of styles (as they were when briefed); sends record each supplier it went to.
+const newId = (p) => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+const briefOut = (b, sends) => ({ id: b.id, rootId: b.root_id || b.id, version: b.version || 1, title: b.title, note: b.note || '',
+    brand: b.brand || '', styles: b.styles || [], createdById: b.created_by_id, createdByName: b.created_by_name, createdAt: b.created_at,
+    sends: sends.filter(x => x.brief_id === b.id).map(x => ({ id: x.id, supplier: x.supplier || '', method: x.method || '', sentById: x.sent_by_id, sentByName: x.sent_by_name, sentAt: x.sent_at })) });
+const canManage = (req, ownerId) => isAdminName(req.headers['x-user-name']) || (ownerId && String(ownerId) === String(req.headers['x-user-id']));
+
+app.get('/briefs', async (req, res) => {
+    try {
+        const acc = await userAccess(req);
+        if (acc.readOnly) return res.json({ briefs: [] });
+        const b = await pool.query('SELECT * FROM briefs ORDER BY created_at DESC');
+        const sends = await pool.query('SELECT * FROM brief_sends ORDER BY sent_at ASC');
+        const list = b.rows.filter(x => !x.brand || brandOk(acc, x.brand)).map(x => briefOut(x, sends.rows));
+        res.json({ briefs: list });
+    } catch (err) { console.error('briefs list', err); res.status(500).json({ error: 'Server error' }); }
+});
+
+app.post('/briefs', async (req, res) => {
+    try {
+        const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
+        const d = req.body || {};
+        const title = String(d.title || '').trim(); if (!title) return res.status(400).json({ error: 'A brief needs a title' });
+        if (d.brand && !brandOk(acc, d.brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
+        // Keep the snapshot lean: no embedded image data
+        const styles = (Array.isArray(d.styles) ? d.styles : []).slice(0, 500).map(x => ({
+            devId: String(x.devId || ''), name: String(x.name || ''), devName: String(x.devName || ''), season: String(x.season || ''),
+            dept: String(x.dept || ''), pantone: String(x.pantone || ''), image: (typeof x.image === 'string' && x.image.indexOf('data:') !== 0) ? x.image : null }));
+        if (!styles.length) return res.status(400).json({ error: 'A brief needs at least one style' });
+        let rootId = null, version = 1;
+        if (d.parentId) {
+            const p = await pool.query('SELECT id, root_id FROM briefs WHERE id=$1', [d.parentId]);
+            if (p.rows[0]) { rootId = p.rows[0].root_id || p.rows[0].id;
+                const v = await pool.query('SELECT COALESCE(MAX(version),1) AS v FROM briefs WHERE id=$1 OR root_id=$1', [rootId]); version = (+v.rows[0].v || 1) + 1; }
+        }
+        const id = newId('brf');
+        const r = await pool.query(`INSERT INTO briefs (id, root_id, version, title, note, brand, styles, created_by_id, created_by_name)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+            [id, rootId, version, title, String(d.note || ''), d.brand || null, JSON.stringify(styles), req.headers['x-user-id'] || null, req.headers['x-user-name'] || null]);
+        res.json({ brief: briefOut(r.rows[0], []) });
+    } catch (err) { console.error('brief create', err); res.status(500).json({ error: 'Server error' }); }
+});
+
+app.post('/briefs/:id/sends', async (req, res) => {
+    try {
+        const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
+        const b = await pool.query('SELECT id, brand FROM briefs WHERE id=$1', [req.params.id]);
+        if (!b.rows[0]) return res.status(404).json({ error: 'Brief not found' });
+        if (b.rows[0].brand && !brandOk(acc, b.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
+        const d = req.body || {}, id = newId('snd');
+        const r = await pool.query(`INSERT INTO brief_sends (id, brief_id, supplier, method, sent_by_id, sent_by_name) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+            [id, req.params.id, String(d.supplier || '').trim().slice(0, 200) || null, String(d.method || '').slice(0, 30) || null, req.headers['x-user-id'] || null, req.headers['x-user-name'] || null]);
+        const x = r.rows[0];
+        res.json({ send: { id: x.id, supplier: x.supplier || '', method: x.method || '', sentById: x.sent_by_id, sentByName: x.sent_by_name, sentAt: x.sent_at } });
+    } catch (err) { console.error('brief send', err); res.status(500).json({ error: 'Server error' }); }
+});
+
+app.delete('/briefs/:id/sends/:sendId', async (req, res) => {
+    try {
+        const x = await pool.query('SELECT sent_by_id FROM brief_sends WHERE id=$1 AND brief_id=$2', [req.params.sendId, req.params.id]);
+        if (!x.rows[0]) return res.status(404).json({ error: 'Not found' });
+        if (!canManage(req, x.rows[0].sent_by_id)) return res.status(403).json({ error: 'Only the person who sent it or an admin can remove this' });
+        await pool.query('DELETE FROM brief_sends WHERE id=$1', [req.params.sendId]);
+        res.json({ success: true });
+    } catch (err) { res.status(500).json({ error: 'Server error' }); }
+});
+
+app.delete('/briefs/:id', async (req, res) => {
+    try {
+        const x = await pool.query('SELECT created_by_id FROM briefs WHERE id=$1', [req.params.id]);
+        if (!x.rows[0]) return res.status(404).json({ error: 'Not found' });
+        if (!canManage(req, x.rows[0].created_by_id)) return res.status(403).json({ error: 'Only the person who made it or an admin can delete this brief' });
+        await pool.query('DELETE FROM briefs WHERE id=$1', [req.params.id]);
+        res.json({ success: true });
+    } catch (err) { res.status(500).json({ error: 'Server error' }); }
+});
+
 // ── DEVELOPMENTS ──────────────────────────────────────────────────────────────
 
 app.get('/developments', async (req, res) => {
@@ -1292,6 +1372,17 @@ async function ensureTables(){
     await pool.query(`ALTER TABLE packs ADD COLUMN IF NOT EXISTS notes TEXT`).catch(function(){});
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS brands JSONB`).catch(e=>console.error('brands col', e.message));
     // Rejected requests used to be kept with status 'rejected'; they are now deleted
+    // Supplier briefs: a saved snapshot of what was briefed, and each time it was sent
+    await pool.query(`CREATE TABLE IF NOT EXISTS briefs (
+        id VARCHAR(60) PRIMARY KEY, root_id VARCHAR(60), version INT DEFAULT 1,
+        title TEXT NOT NULL, note TEXT, brand VARCHAR(200),
+        styles JSONB NOT NULL DEFAULT '[]', created_by_id VARCHAR(100), created_by_name VARCHAR(200),
+        created_at TIMESTAMP DEFAULT NOW())`).catch(e=>console.error('briefs table', e.message));
+    await pool.query(`CREATE TABLE IF NOT EXISTS brief_sends (
+        id VARCHAR(60) PRIMARY KEY, brief_id VARCHAR(60) NOT NULL REFERENCES briefs(id) ON DELETE CASCADE,
+        supplier VARCHAR(200), method VARCHAR(30), sent_by_id VARCHAR(100), sent_by_name VARCHAR(200),
+        sent_at TIMESTAMP DEFAULT NOW())`).catch(e=>console.error('brief_sends table', e.message));
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_brief_sends_brief ON brief_sends(brief_id)`).catch(()=>{});
     // One-off clean-ups: each runs once ever, recorded in app_migrations
     await pool.query(`CREATE TABLE IF NOT EXISTS app_migrations (id VARCHAR(100) PRIMARY KEY, ran_at TIMESTAMP DEFAULT NOW(), note TEXT)`).catch(e=>console.error('migrations table', e.message));
     await runOnce('2026-12-03-erase-supplier-accounts', async (c) => {
