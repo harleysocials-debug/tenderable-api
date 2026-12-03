@@ -448,6 +448,35 @@ app.delete('/admin/users/:userId', async (req, res) => {
     }
 });
 
+// ── STYLE REACTIONS ─────────────────────────────────────────────────────────
+const REACTIONS = ['🔥', '😍', '👍', '💯', '👀', '🤔'];
+const styleKey = (name) => String(name || '').trim().toLowerCase().slice(0, 300);
+app.get('/reactions', async (req, res) => {
+    try {
+        const acc = await userAccess(req);
+        if (acc.readOnly) return res.json({ reactions: [] });
+        const r = await pool.query('SELECT r.dev_id, r.style_key, r.emoji, r.user_name, r.created_at, d.brand FROM style_reactions r JOIN developments d ON d.id = r.dev_id ORDER BY r.created_at ASC');
+        res.json({ reactions: r.rows.filter(x => !x.brand || brandOk(acc, x.brand)).map(x => ({ devId: x.dev_id, style: x.style_key, emoji: x.emoji, userName: x.user_name, at: x.created_at })) });
+    } catch (err) { console.error('reactions list', err); res.status(500).json({ error: 'Server error' }); }
+});
+// Toggle: reacting again with the same emoji removes it
+app.post('/reactions', async (req, res) => {
+    try {
+        const acc = await userAccess(req);
+        if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
+        const d = req.body || {}, who = req.headers['x-user-name'];
+        if (!who) return res.status(401).json({ error: 'Sign in again' });
+        if (REACTIONS.indexOf(d.emoji) < 0) return res.status(400).json({ error: 'Unknown reaction' });
+        const dev = await pool.query('SELECT brand FROM developments WHERE id=$1', [d.devId]);
+        if (!dev.rows[0]) return res.status(404).json({ error: 'Development not found' });
+        if (dev.rows[0].brand && !brandOk(acc, dev.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
+        const key = styleKey(d.style); if (!key) return res.status(400).json({ error: 'Missing style' });
+        const del = await pool.query('DELETE FROM style_reactions WHERE dev_id=$1 AND style_key=$2 AND user_name=$3 AND emoji=$4', [d.devId, key, who, d.emoji]);
+        if (!del.rowCount) await pool.query('INSERT INTO style_reactions (dev_id, style_key, emoji, user_id, user_name) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [d.devId, key, d.emoji, req.headers['x-user-id'] || null, who]);
+        res.json({ on: !del.rowCount });
+    } catch (err) { console.error('reaction toggle', err); res.status(500).json({ error: 'Server error' }); }
+});
+
 // ── SUPPLIER BRIEFS ───────────────────────────────────────────────────────────
 // A brief is a snapshot of styles (as they were when briefed); sends record each supplier it went to.
 const newId = (p) => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -1383,6 +1412,11 @@ async function ensureTables(){
         supplier VARCHAR(200), method VARCHAR(30), sent_by_id VARCHAR(100), sent_by_name VARCHAR(200),
         sent_at TIMESTAMP DEFAULT NOW())`).catch(e=>console.error('brief_sends table', e.message));
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_brief_sends_brief ON brief_sends(brief_id)`).catch(()=>{});
+    // Emoji reactions on styles (one row per person per emoji per style)
+    await pool.query(`CREATE TABLE IF NOT EXISTS style_reactions (
+        id SERIAL PRIMARY KEY, dev_id VARCHAR(60) NOT NULL, style_key TEXT NOT NULL, emoji VARCHAR(16) NOT NULL,
+        user_id VARCHAR(100), user_name VARCHAR(200) NOT NULL, created_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE (dev_id, style_key, user_name, emoji))`).catch(e=>console.error('reactions table', e.message));
     // One-off clean-ups: each runs once ever, recorded in app_migrations
     await pool.query(`CREATE TABLE IF NOT EXISTS app_migrations (id VARCHAR(100) PRIMARY KEY, ran_at TIMESTAMP DEFAULT NOW(), note TEXT)`).catch(e=>console.error('migrations table', e.message));
     await runOnce('2026-12-03-erase-supplier-accounts', async (c) => {
