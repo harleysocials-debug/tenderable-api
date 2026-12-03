@@ -964,16 +964,24 @@ app.get('/direct-messages', async (req, res) => {
 
 app.post('/direct-messages', async (req, res) => {
     try {
-        const { toUserId, toUserName, message, groupId } = req.body;
+        const { toUserId, toUserName, message, groupId, replyTo } = req.body;
         const fromUserId = req.headers['x-user-id'];
         const fromUserName = req.headers['x-user-name'];
         const acc = await userAccess(req);
         if (!String(message || '').trim()) return res.status(400).json({ error: 'Empty message' });
+        // Replying to a specific message: it must be in this same chat. Keep a short copy so the quote survives a delete.
+        let replyId = null, replyPreview = null;
+        if (replyTo) {
+            const q = await pool.query('SELECT id, from_user_id, from_user_name, to_user_id, group_id, message FROM direct_messages WHERE id=$1', [replyTo]);
+            const o = q.rows[0];
+            const same = o && (groupId ? o.group_id === groupId : (!o.group_id && ((String(o.from_user_id) === String(fromUserId) && String(o.to_user_id) === String(toUserId)) || (String(o.from_user_id) === String(toUserId) && String(o.to_user_id) === String(fromUserId)))));
+            if (same) { replyId = o.id; replyPreview = { id: o.id, fromUserId: o.from_user_id, name: o.from_user_name || '', text: String(o.message || '').slice(0, 300) }; }
+        }
         if (groupId) {
             const m = await pool.query('SELECT 1 FROM chat_group_members WHERE group_id=$1 AND user_id=$2', [groupId, fromUserId]);
             if (!m.rowCount) return res.status(403).json({ error: 'You’re not in this group' });
             const gid = 'dm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-            await pool.query(`INSERT INTO direct_messages (id,from_user_id,from_user_name,to_user_id,to_user_name,message,created_at,group_id) VALUES ($1,$2,$3,NULL,NULL,$4,NOW(),$5)`, [gid, fromUserId, fromUserName, message, groupId]);
+            await pool.query(`INSERT INTO direct_messages (id,from_user_id,from_user_name,to_user_id,to_user_name,message,created_at,group_id,reply_to,reply_preview) VALUES ($1,$2,$3,NULL,NULL,$4,NOW(),$5,$6,$7)`, [gid, fromUserId, fromUserName, message, groupId, replyId, replyPreview ? JSON.stringify(replyPreview) : null]);
             await pool.query('UPDATE chat_group_members SET last_read_at=NOW() WHERE group_id=$1 AND user_id=$2', [groupId, fromUserId]);
             return res.json({ success: true, id: gid });
         }
@@ -984,14 +992,42 @@ app.post('/direct-messages', async (req, res) => {
         }
         const id = 'dm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
         await pool.query(
-            `INSERT INTO direct_messages (id,from_user_id,from_user_name,to_user_id,to_user_name,message,created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,NOW())`,
-            [id, fromUserId, fromUserName, toUserId, toUserName, message]
+            `INSERT INTO direct_messages (id,from_user_id,from_user_name,to_user_id,to_user_name,message,created_at,reply_to,reply_preview)
+             VALUES ($1,$2,$3,$4,$5,$6,NOW(),$7,$8)`,
+            [id, fromUserId, fromUserName, toUserId, toUserName, message, replyId, replyPreview ? JSON.stringify(replyPreview) : null]
         );
         res.json({ success: true, id });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
+});
+
+// Emoji reactions on a message (toggle). reactions = { "✅": [{id, name}], ... }
+const DM_REACTIONS = ['✅', '👍', '❤️', '😂', '🔥', '👀', '🙏'];
+app.post('/direct-messages/:id/react', async (req, res) => {
+    const userId = req.headers['x-user-id'], userName = req.headers['x-user-name'] || '';
+    const emoji = String((req.body || {}).emoji || '');
+    if (!userId) return res.status(401).json({ error: 'Sign in again' });
+    if (DM_REACTIONS.indexOf(emoji) < 0) return res.status(400).json({ error: 'Unknown reaction' });
+    const c = await pool.connect();
+    try {
+        await c.query('BEGIN');
+        const q = await c.query('SELECT id, from_user_id, to_user_id, group_id, reactions FROM direct_messages WHERE id=$1 FOR UPDATE', [req.params.id]);
+        const m = q.rows[0];
+        if (!m) { await c.query('ROLLBACK'); return res.status(404).json({ error: 'Message not found' }); }
+        let ok = String(m.from_user_id) === String(userId) || String(m.to_user_id) === String(userId);
+        if (m.group_id) ok = (await c.query('SELECT 1 FROM chat_group_members WHERE group_id=$1 AND user_id=$2', [m.group_id, userId])).rowCount > 0;
+        if (!ok) { await c.query('ROLLBACK'); return res.status(403).json({ error: 'Not your chat' }); }
+        const rx = (m.reactions && typeof m.reactions === 'object') ? m.reactions : {};
+        const list = Array.isArray(rx[emoji]) ? rx[emoji] : [];
+        const had = list.some(x => String(x.id) === String(userId));
+        rx[emoji] = had ? list.filter(x => String(x.id) !== String(userId)) : list.concat([{ id: userId, name: userName, at: new Date().toISOString() }]);
+        if (!rx[emoji].length) delete rx[emoji];
+        await c.query('UPDATE direct_messages SET reactions=$1 WHERE id=$2', [JSON.stringify(rx), m.id]);
+        await c.query('COMMIT');
+        res.json({ success: true, reactions: rx });
+    } catch (err) { await c.query('ROLLBACK').catch(() => {}); console.error('dm react', err); res.status(500).json({ error: 'Server error' }); }
+    finally { c.release(); }
 });
 
 app.put('/direct-messages/read', async (req, res) => {
@@ -1618,6 +1654,10 @@ async function ensureTables(){
     await pool.query(`ALTER TABLE direct_messages ALTER COLUMN to_user_id DROP NOT NULL`).catch(()=>{});
     await pool.query(`ALTER TABLE direct_messages ALTER COLUMN to_user_name DROP NOT NULL`).catch(()=>{});
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_dm_group ON direct_messages(group_id)`).catch(()=>{});
+    // Message reactions + replies
+    await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reactions JSONB DEFAULT '{}'`).catch(e=>console.error('dm reactions col', e.message));
+    await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reply_to VARCHAR(80)`).catch(e=>console.error('dm reply col', e.message));
+    await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reply_preview JSONB`).catch(e=>console.error('dm reply preview col', e.message));
     // One-off clean-ups: each runs once ever, recorded in app_migrations
     await pool.query(`CREATE TABLE IF NOT EXISTS app_migrations (id VARCHAR(100) PRIMARY KEY, ran_at TIMESTAMP DEFAULT NOW(), note TEXT)`).catch(e=>console.error('migrations table', e.message));
     await runOnce('2026-12-03-style-ids', async (c) => {
