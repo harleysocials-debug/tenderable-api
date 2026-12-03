@@ -526,7 +526,7 @@ app.post('/reactions', async (req, res) => {
 // A brief is a snapshot of styles (as they were when briefed); sends record each supplier it went to.
 const newId = (p) => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
 const briefOut = (b, sends) => ({ id: b.id, rootId: b.root_id || b.id, version: b.version || 1, title: b.title, note: b.note || '',
-    brand: b.brand || '', styles: b.styles || [], createdById: b.created_by_id, createdByName: b.created_by_name, createdAt: b.created_at,
+    brand: b.brand || '', kind: b.kind || 'supplier', options: b.options || {}, styles: b.styles || [], createdById: b.created_by_id, createdByName: b.created_by_name, createdAt: b.created_at,
     sends: sends.filter(x => x.brief_id === b.id).map(x => ({ id: x.id, supplier: x.supplier || '', method: x.method || '', sentById: x.sent_by_id, sentByName: x.sent_by_name, sentAt: x.sent_at })) });
 const canManage = (req, ownerId) => isAdminName(req.headers['x-user-name']) || (ownerId && String(ownerId) === String(req.headers['x-user-id']));
 
@@ -549,9 +549,16 @@ app.post('/briefs', async (req, res) => {
         const title = String(d.title || '').trim(); if (!title) return res.status(400).json({ error: 'A brief needs a title' });
         if (d.brand && !brandOk(acc, d.brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
         // Keep the snapshot lean: no embedded image data
-        const styles = (Array.isArray(d.styles) ? d.styles : []).slice(0, 500).map(x => ({
-            devId: String(x.devId || ''), name: String(x.name || ''), devName: String(x.devName || ''), season: String(x.season || ''),
-            dept: String(x.dept || ''), pantone: String(x.pantone || ''), image: (typeof x.image === 'string' && x.image.indexOf('data:') !== 0) ? x.image : null }));
+        const kind = d.kind === 'buyer' ? 'buyer' : 'supplier';
+        const s200 = v => String(v == null ? '' : v).slice(0, 300);
+        const styles = (Array.isArray(d.styles) ? d.styles : []).slice(0, 500).map(x => {
+            const o = { devId: String(x.devId || ''), name: String(x.name || ''), devName: String(x.devName || ''), season: String(x.season || ''),
+                dept: String(x.dept || ''), pantone: String(x.pantone || ''), image: (typeof x.image === 'string' && x.image.indexOf('data:') !== 0) ? x.image : null };
+            // Buyer briefs also keep the details shown in the Excel table
+            if (kind === 'buyer') ['colour', 'stage', 'designer', 'block', 'fabric', 'lead', 'theme', 'retail', 'cost'].forEach(k => { if (x[k] != null && x[k] !== '') o[k] = s200(x[k]); });
+            return o; });
+        const opt = d.options && typeof d.options === 'object' ? d.options : {};
+        const options = kind === 'buyer' ? { currency: ['USD', 'GBP', 'EUR'].indexOf(opt.currency) >= 0 ? opt.currency : 'USD' } : {};
         if (!styles.length) return res.status(400).json({ error: 'A brief needs at least one style' });
         let rootId = null, version = 1;
         if (d.parentId) {
@@ -560,9 +567,9 @@ app.post('/briefs', async (req, res) => {
                 const v = await pool.query('SELECT COALESCE(MAX(version),1) AS v FROM briefs WHERE id=$1 OR root_id=$1', [rootId]); version = (+v.rows[0].v || 1) + 1; }
         }
         const id = newId('brf');
-        const r = await pool.query(`INSERT INTO briefs (id, root_id, version, title, note, brand, styles, created_by_id, created_by_name)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-            [id, rootId, version, title, String(d.note || ''), d.brand || null, JSON.stringify(styles), req.headers['x-user-id'] || null, req.headers['x-user-name'] || null]);
+        const r = await pool.query(`INSERT INTO briefs (id, root_id, version, title, note, brand, styles, created_by_id, created_by_name, kind, options)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+            [id, rootId, version, title, String(d.note || ''), d.brand || null, JSON.stringify(styles), req.headers['x-user-id'] || null, req.headers['x-user-name'] || null, kind, JSON.stringify(options)]);
         res.json({ brief: briefOut(r.rows[0], []) });
     } catch (err) { console.error('brief create', err); res.status(500).json({ error: 'Server error' }); }
 });
@@ -1471,6 +1478,9 @@ async function ensureTables(){
         title TEXT NOT NULL, note TEXT, brand VARCHAR(200),
         styles JSONB NOT NULL DEFAULT '[]', created_by_id VARCHAR(100), created_by_name VARCHAR(200),
         created_at TIMESTAMP DEFAULT NOW())`).catch(e=>console.error('briefs table', e.message));
+    // Buyer briefs (Excel buying table) share the table: kind = 'supplier' | 'buyer'
+    await pool.query(`ALTER TABLE briefs ADD COLUMN IF NOT EXISTS kind VARCHAR(20) DEFAULT 'supplier'`).catch(e=>console.error('briefs kind', e.message));
+    await pool.query(`ALTER TABLE briefs ADD COLUMN IF NOT EXISTS options JSONB DEFAULT '{}'`).catch(e=>console.error('briefs options', e.message));
     await pool.query(`CREATE TABLE IF NOT EXISTS brief_sends (
         id VARCHAR(60) PRIMARY KEY, brief_id VARCHAR(60) NOT NULL REFERENCES briefs(id) ON DELETE CASCADE,
         supplier VARCHAR(200), method VARCHAR(30), sent_by_id VARCHAR(100), sent_by_name VARCHAR(200),
