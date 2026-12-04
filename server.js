@@ -636,6 +636,134 @@ app.post('/styles/move', async (req, res) => {
     } catch (err) { console.error('style move', err); res.status(500).json({ error: 'Server error' }); }
 });
 
+// ── EDITS (hand-picked boards) ────────────────────────────────────────────────
+// A named, ordered set of styles from anywhere (any brand/department/season), with a note per style.
+// Private to the owner until shared; people it's shared with can edit by default.
+// items: [{devId, sid, note, addedBy, addedAt}] — live links to styles by their permanent id.
+// shares: [{id, name, role:'edit'|'view'}]; share_all + share_all_role = everyone in the team.
+function editRole(e, uid) {
+    if (!uid) return null;
+    if (String(e.owner_id) === String(uid)) return 'owner';
+    const sh = (e.shares || []).find(x => String(x.id) === String(uid));
+    if (sh) return sh.role === 'view' ? 'view' : 'edit';
+    if (e.share_all) return e.share_all_role === 'view' ? 'view' : 'edit';
+    return null;
+}
+const canEditRole = r => r === 'owner' || r === 'edit';
+async function formatEdits(rows, req) {
+    const acc = await userAccess(req), uid = req.headers['x-user-id'];
+    const ids = [...new Set(rows.flatMap(e => (e.items || []).map(i => i.devId)))];
+    const devs = {};
+    if (ids.length) (await pool.query('SELECT id, brand, products FROM developments WHERE id = ANY($1)', [ids])).rows.forEach(d => { devs[d.id] = d; });
+    return rows.map(e => ({
+        id: e.id, name: e.name, description: e.description || '', numbered: !!e.numbered, groupBy: e.group_by || 'none',
+        ownerId: e.owner_id, ownerName: e.owner_name, shareAll: !!e.share_all, shareAllRole: e.share_all_role || 'edit', shares: e.shares || [],
+        createdAt: e.created_at, updatedAt: e.updated_at, updatedByName: e.updated_by_name || e.owner_name, myRole: editRole(e, uid),
+        items: (e.items || []).map(i => {
+            const d = devs[i.devId]; let status = 'ok';
+            if (!d) status = 'removed';
+            else if (d.brand && !brandOk(acc, d.brand)) status = 'noaccess';
+            else { const p = (d.products || []).find(x => x && x.sid === i.sid); if (!p) status = 'removed'; else if (p.vault) status = 'vault'; }
+            return Object.assign({}, i, { status });
+        })
+    }));
+}
+async function oneEdit(req, id) { const r = await pool.query('SELECT * FROM edits WHERE id=$1', [id]); return r.rows[0] ? (await formatEdits(r.rows, req))[0] : null; }
+const cleanItems = arr => (Array.isArray(arr) ? arr : []).filter(i => i && i.devId && i.sid).slice(0, 500).map(i => ({ devId: String(i.devId), sid: String(i.sid) }));
+// Run a change against one edit inside a transaction, with permission checks
+async function withEdit(req, res, need, fn) {
+    const uid = req.headers['x-user-id'];
+    if (!uid) return res.status(401).json({ error: 'Sign in again' });
+    const c = await pool.connect();
+    try {
+        await c.query('BEGIN');
+        const r = await c.query('SELECT * FROM edits WHERE id=$1 FOR UPDATE', [req.params.id]);
+        const e = r.rows[0];
+        if (!e) { await c.query('ROLLBACK'); return res.status(404).json({ error: 'That Edit no longer exists' }); }
+        const role = editRole(e, uid);
+        const ok = need === 'owner' ? role === 'owner' : need === 'edit' ? canEditRole(role) : !!role;
+        if (!ok) { await c.query('ROLLBACK'); return res.status(403).json({ error: need === 'owner' ? 'Only the owner can do that' : 'You can only view this Edit' }); }
+        const out = await fn(e, c, role);
+        if (out && out.error) { await c.query('ROLLBACK'); return res.status(out.status || 400).json({ error: out.error }); }
+        if (out !== 'deleted') await c.query('UPDATE edits SET updated_at=NOW(), updated_by_name=$2 WHERE id=$1', [e.id, req.headers['x-user-name'] || '']);
+        await c.query('COMMIT');
+        if (out === 'deleted') return res.json({ success: true });
+        res.json({ success: true, edit: await oneEdit(req, e.id), added: out && out.added });
+    } catch (err) { await c.query('ROLLBACK').catch(() => {}); console.error('edit', err); res.status(500).json({ error: 'Server error' }); }
+    finally { c.release(); }
+}
+app.get('/edits', async (req, res) => {
+    try {
+        const uid = req.headers['x-user-id']; if (!uid) return res.json({ edits: [] });
+        const r = await pool.query(`SELECT * FROM edits WHERE owner_id=$1 OR share_all=true OR shares @> $2::jsonb ORDER BY updated_at DESC`, [String(uid), JSON.stringify([{ id: String(uid) }])]);
+        res.json({ edits: await formatEdits(r.rows, req) });
+    } catch (err) { console.error('edits get', err); res.status(500).json({ error: 'Server error' }); }
+});
+app.post('/edits', async (req, res) => {
+    try {
+        const uid = req.headers['x-user-id'], uname = req.headers['x-user-name'] || '';
+        if (!uid) return res.status(401).json({ error: 'Sign in again' });
+        const acc = await userAccess(req); if (acc.readOnly) return res.status(403).json({ error: 'Your account is view-only' });
+        const d = req.body || {}, name = String(d.name || '').trim().slice(0, 120);
+        if (!name) return res.status(400).json({ error: 'Give the Edit a name' });
+        const now = new Date().toISOString(), seen = new Set();
+        const items = (Array.isArray(d.items) ? d.items : []).filter(i => i && i.devId && i.sid).slice(0, 500).map(i => ({ devId: String(i.devId), sid: String(i.sid), note: String(i.note || '').slice(0, 300), addedBy: uname, addedAt: now }))
+            .filter(i => { const k = i.devId + '|' + i.sid; if (seen.has(k)) return false; seen.add(k); return true; });
+        const id = 'edit-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+        await pool.query(`INSERT INTO edits (id, name, description, numbered, group_by, owner_id, owner_name, items, shares, share_all, share_all_role, updated_by_name)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'[]',false,'edit',$7)`, [id, name, String(d.description || '').slice(0, 1000), !!d.numbered, ['dept', 'brand'].indexOf(d.groupBy) >= 0 ? d.groupBy : 'none', String(uid), uname, JSON.stringify(items)]);
+        res.json({ success: true, edit: await oneEdit(req, id) });
+    } catch (err) { console.error('edits post', err); res.status(500).json({ error: 'Server error' }); }
+});
+// Rename / description / numbering / grouping
+app.put('/edits/:id', (req, res) => withEdit(req, res, 'edit', async (e, c) => {
+    const d = req.body || {}, sets = [], vals = [];
+    if (d.name !== undefined) { const n = String(d.name || '').trim().slice(0, 120); if (!n) return { error: 'Give the Edit a name' }; vals.push(n); sets.push('name=$' + (vals.length + 1)); }
+    if (d.description !== undefined) { vals.push(String(d.description || '').slice(0, 1000)); sets.push('description=$' + (vals.length + 1)); }
+    if (d.numbered !== undefined) { vals.push(!!d.numbered); sets.push('numbered=$' + (vals.length + 1)); }
+    if (d.groupBy !== undefined) { vals.push(['dept', 'brand'].indexOf(d.groupBy) >= 0 ? d.groupBy : 'none'); sets.push('group_by=$' + (vals.length + 1)); }
+    if (sets.length) await c.query('UPDATE edits SET ' + sets.join(', ') + ' WHERE id=$1', [e.id].concat(vals));
+}));
+// Add styles (skips ones already there)
+app.post('/edits/:id/items', (req, res) => withEdit(req, res, 'edit', async (e, c) => {
+    const items = e.items || [], have = new Set(items.map(i => i.devId + '|' + i.sid)), now = new Date().toISOString(); let added = 0;
+    cleanItems((req.body || {}).items).forEach(i => { const k = i.devId + '|' + i.sid; if (have.has(k)) return; have.add(k); items.push({ devId: i.devId, sid: i.sid, note: '', addedBy: req.headers['x-user-name'] || '', addedAt: now }); added++; });
+    await c.query('UPDATE edits SET items=$1 WHERE id=$2', [JSON.stringify(items), e.id]);
+    return { added };
+}));
+// Item changes: {op:'note', key, note} | {op:'remove', keys:[...]} | {op:'order', keys:[...]}  (key = devId|sid)
+app.post('/edits/:id/op', (req, res) => withEdit(req, res, 'edit', async (e, c) => {
+    const d = req.body || {}, kOf = i => i.devId + '|' + i.sid; let items = (e.items || []).slice();
+    if (d.op === 'note') { const it = items.find(i => kOf(i) === d.key); if (!it) return { error: 'That style isn’t in this Edit any more', status: 404 }; it.note = String(d.note || '').slice(0, 300); }
+    else if (d.op === 'remove') { const ks = new Set(Array.isArray(d.keys) ? d.keys : [d.key]); items = items.filter(i => !ks.has(kOf(i))); }
+    else if (d.op === 'order') { // keys in the new order; anything not listed (e.g. just added by someone else) keeps its place at the end
+        const pos = {}; (Array.isArray(d.keys) ? d.keys : []).forEach((k, n) => { pos[k] = n; });
+        items = items.map((i, n) => [i, n]).sort((a, b) => { const pa = pos[kOf(a[0])], pb = pos[kOf(b[0])]; return (pa === undefined ? 1e6 + a[1] : pa) - (pb === undefined ? 1e6 + b[1] : pb); }).map(x => x[0]);
+    } else return { error: 'Unknown change' };
+    await c.query('UPDATE edits SET items=$1 WHERE id=$2', [JSON.stringify(items), e.id]);
+}));
+// Sharing (owner): {shareAll, shareAllRole, people:[{id,name,role}]}
+app.put('/edits/:id/share', (req, res) => withEdit(req, res, 'owner', async (e, c) => {
+    const d = req.body || {};
+    const people = (Array.isArray(d.people) ? d.people : []).filter(x => x && x.id && String(x.id) !== String(e.owner_id)).slice(0, 200)
+        .map(x => ({ id: String(x.id), name: String(x.name || ''), role: x.role === 'view' ? 'view' : 'edit' }));
+    await c.query('UPDATE edits SET shares=$1, share_all=$2, share_all_role=$3 WHERE id=$4', [JSON.stringify(people), !!d.shareAll, d.shareAllRole === 'view' ? 'view' : 'edit', e.id]);
+}));
+// Sending an Edit in Messages gives the recipients access (can edit), if they don't have it already
+app.post('/edits/:id/share-add', (req, res) => withEdit(req, res, 'edit', async (e, c) => {
+    const shares = (e.shares || []).slice(), have = new Set(shares.map(x => String(x.id)).concat([String(e.owner_id)]));
+    (Array.isArray((req.body || {}).people) ? req.body.people : []).slice(0, 200).forEach(x => { if (!x || !x.id || have.has(String(x.id))) return; have.add(String(x.id)); shares.push({ id: String(x.id), name: String(x.name || ''), role: 'edit' }); });
+    await c.query('UPDATE edits SET shares=$1 WHERE id=$2', [JSON.stringify(shares), e.id]);
+}));
+// Remove yourself from an Edit someone shared with you
+app.post('/edits/:id/leave', (req, res) => withEdit(req, res, 'view', async (e, c, role) => {
+    if (role === 'owner') return { error: 'You own this Edit — delete it instead' };
+    const uid = String(req.headers['x-user-id']);
+    if (!(e.shares || []).some(x => String(x.id) === uid)) return { error: 'This Edit is shared with everyone, so you can’t leave it' };
+    await c.query('UPDATE edits SET shares=$1 WHERE id=$2', [JSON.stringify((e.shares || []).filter(x => String(x.id) !== uid)), e.id]);
+}));
+app.delete('/edits/:id', (req, res) => withEdit(req, res, 'owner', async (e, c) => { await c.query('DELETE FROM edits WHERE id=$1', [e.id]); return 'deleted'; }));
+
 // ── SUPPLIER BRIEFS ───────────────────────────────────────────────────────────
 // A brief is a snapshot of styles (as they were when briefed); sends record each supplier it went to.
 const newId = (p) => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -1677,6 +1805,11 @@ async function ensureTables(){
     await pool.query(`ALTER TABLE direct_messages ALTER COLUMN to_user_name DROP NOT NULL`).catch(()=>{});
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_dm_group ON direct_messages(group_id)`).catch(()=>{});
     await pool.query(`CREATE TABLE IF NOT EXISTS dm_cleared (user_id VARCHAR(80) NOT NULL, convo_key VARCHAR(120) NOT NULL, cleared_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, convo_key))`).catch(e=>console.error('dm_cleared', e.message));
+    await pool.query(`CREATE TABLE IF NOT EXISTS edits (
+        id VARCHAR(80) PRIMARY KEY, name TEXT NOT NULL, description TEXT DEFAULT '', numbered BOOLEAN DEFAULT false, group_by VARCHAR(20) DEFAULT 'none',
+        owner_id VARCHAR(80) NOT NULL, owner_name TEXT, items JSONB DEFAULT '[]', shares JSONB DEFAULT '[]',
+        share_all BOOLEAN DEFAULT false, share_all_role VARCHAR(10) DEFAULT 'edit', updated_by_name TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW())`).catch(e=>console.error('edits table', e.message));
     // Message reactions + replies
     await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reactions JSONB DEFAULT '{}'`).catch(e=>console.error('dm reactions col', e.message));
     await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reply_to VARCHAR(80)`).catch(e=>console.error('dm reply col', e.message));
