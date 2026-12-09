@@ -652,6 +652,7 @@ app.post('/styles/move', async (req, res) => {
             const tp = (to.products || []).concat([st]);
             await c.query('UPDATE developments SET products=$1, edited_at=NOW() WHERE id=$2', [JSON.stringify(fp), from.id]);
             await c.query('UPDATE developments SET products=$1, edited_at=NOW() WHERE id=$2', [JSON.stringify(tp), to.id]);
+            await c.query('UPDATE style_reactions SET dev_id=$1 WHERE dev_id=$2 AND style_key=$3', [to.id, from.id, styleKey('#' + d.sid)]).catch(() => {});   // reactions travel with the style
             await c.query('COMMIT');
             res.json({ success: true });
         } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
@@ -1921,6 +1922,21 @@ async function ensureTables(){
               AND (a.created_at < b.created_at OR (a.created_at = b.created_at AND a.id < b.id))`);
         console.log('One reaction per person: removed ' + r.rowCount + ' extra');
         return 'removed ' + r.rowCount;
+    });
+    // Reactions used to be keyed by style name, so colourways sharing a name in one development
+    // all got the same reaction. Re-key each to its style id (first style with that name).
+    await runOnce('2026-12-09-reactions-by-style-id', async (c) => {
+        const rx = await c.query("SELECT id, dev_id, style_key FROM style_reactions WHERE style_key NOT LIKE '#%'");
+        const devs = {}; let moved = 0, kept = 0;
+        for (const r of rx.rows) {
+            if (!(r.dev_id in devs)) { const d = await c.query('SELECT products FROM developments WHERE id=$1', [r.dev_id]); devs[r.dev_id] = d.rows[0] ? (d.rows[0].products || []) : []; }
+            const p = devs[r.dev_id].find(x => x && x.sid && styleKey(x.description) === r.style_key);
+            if (!p) { kept++; continue; }
+            await c.query('UPDATE style_reactions SET style_key=$1 WHERE id=$2', [styleKey('#' + p.sid), r.id]).catch(() => { kept++; });
+            moved++;
+        }
+        console.log('Reactions re-keyed to style ids: ' + moved + ' (left by name: ' + kept + ')');
+        return 'moved ' + moved + ', kept ' + kept;
     });
     await runOnce('2026-12-03-style-ids', async (c) => {
         const r = await c.query('SELECT id, products FROM developments');
