@@ -4,7 +4,7 @@
   "description": "Tenderable backend API",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
+    "start": "MALLOC_ARENA_MAX=2 node server.js",
     "dev": "nodemon server.js"
   },
   "dependencies": {

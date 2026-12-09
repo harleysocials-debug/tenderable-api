@@ -14,16 +14,22 @@ const crypto = require('crypto');
 
 let sharp = null;
 try { sharp = require('sharp'); } catch (e) { console.warn('sharp not available — thumbnails disabled'); }
+if (sharp) {
+    sharp.cache(false);      // don't keep libvips' own working cache — we keep finished thumbnails ourselves
+    sharp.concurrency(1);    // one thread per resize: keeps memory flat, thumbnails are small anyway
+}
 
 const MIN_BLOB_CHARS = 16 * 1024;                 // smaller data URLs stay inline
 const BLOB_RE = /^https?:\/\/[^\s"']+\/blob\/([a-f0-9]{64})(?:\?[^\s"']*)?$/;
 const HASH_RE = /^[a-f0-9]{64}$/;
 const THUMB_WIDTHS = [160, 320, 480, 800];
-const THUMB_CACHE_MAX = 300;
+const THUMB_CACHE_MAX = 100;                  // finished thumbnails kept ready (browsers cache them for a year)
+const THUMB_CACHE_BYTES = 12 * 1024 * 1024;     // and never more than ~12 MB of them
 
 function createBlobs(pool) {
     const known = new Set();
     const thumbCache = new Map();
+    let thumbBytes = 0;
     let ready = false;
 
     async function init() {
@@ -166,11 +172,15 @@ function createBlobs(pool) {
             if (sharp && THUMB_WIDTHS.includes(w) && /^image\/(jpeg|jpg|png|webp)$/.test(mime)) {
                 const key = h + ':' + w;
                 let thumb = thumbCache.get(key);
-                if (!thumb) {
+                if (thumb) { thumbCache.delete(key); thumbCache.set(key, thumb); }   // most recently used stays longest
+                else {
                     try {
                         thumb = await sharp(buf).rotate().resize({ width: w, withoutEnlargement: true }).flatten({ background: '#ffffff' }).jpeg({ quality: 72 }).toBuffer(); // transparent PNGs get a white background, not black
-                        thumbCache.set(key, thumb);
-                        if (thumbCache.size > THUMB_CACHE_MAX) thumbCache.delete(thumbCache.keys().next().value);
+                        thumbCache.set(key, thumb); thumbBytes += thumb.length;
+                        while (thumbCache.size > THUMB_CACHE_MAX || thumbBytes > THUMB_CACHE_BYTES) {
+                            const oldest = thumbCache.keys().next().value;
+                            thumbBytes -= thumbCache.get(oldest).length; thumbCache.delete(oldest);
+                        }
                     } catch (e) { thumb = null; }
                 }
                 if (thumb) { buf = thumb; mime = 'image/jpeg'; }
