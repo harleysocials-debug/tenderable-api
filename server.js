@@ -504,7 +504,7 @@ app.get('/reactions', async (req, res) => {
         res.json({ reactions: r.rows.filter(x => !x.brand || brandOk(acc, x.brand)).map(x => ({ devId: x.dev_id, style: x.style_key, emoji: x.emoji, userName: x.user_name, at: x.created_at })) });
     } catch (err) { console.error('reactions list', err); res.status(500).json({ error: 'Server error' }); }
 });
-// Toggle: reacting again with the same emoji removes it
+// One reaction per person per style: the same emoji again removes it, a different one replaces it
 app.post('/reactions', async (req, res) => {
     try {
         const acc = await userAccess(req);
@@ -517,6 +517,7 @@ app.post('/reactions', async (req, res) => {
         if (dev.rows[0].brand && !brandOk(acc, dev.rows[0].brand)) return res.status(403).json({ error: 'You don’t have access to that brand' });
         const key = styleKey(d.style); if (!key) return res.status(400).json({ error: 'Missing style' });
         const del = await pool.query('DELETE FROM style_reactions WHERE dev_id=$1 AND style_key=$2 AND user_name=$3 AND emoji=$4', [d.devId, key, who, d.emoji]);
+        if (!del.rowCount) await pool.query('DELETE FROM style_reactions WHERE dev_id=$1 AND style_key=$2 AND user_name=$3', [d.devId, key, who]);
         if (!del.rowCount) await pool.query('INSERT INTO style_reactions (dev_id, style_key, emoji, user_id, user_name) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [d.devId, key, d.emoji, req.headers['x-user-id'] || null, who]);
         res.json({ on: !del.rowCount });
     } catch (err) { console.error('reaction toggle', err); res.status(500).json({ error: 'Server error' }); }
@@ -1817,6 +1818,14 @@ async function ensureTables(){
     await pool.query(`ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS reply_preview JSONB`).catch(e=>console.error('dm reply preview col', e.message));
     // One-off clean-ups: each runs once ever, recorded in app_migrations
     await pool.query(`CREATE TABLE IF NOT EXISTS app_migrations (id VARCHAR(100) PRIMARY KEY, ran_at TIMESTAMP DEFAULT NOW(), note TEXT)`).catch(e=>console.error('migrations table', e.message));
+    // One reaction per person per style: keep each person's most recent
+    await runOnce('2026-12-09-one-reaction-per-person', async (c) => {
+        const r = await c.query(`DELETE FROM style_reactions a USING style_reactions b
+            WHERE a.dev_id=b.dev_id AND a.style_key=b.style_key AND a.user_name=b.user_name
+              AND (a.created_at < b.created_at OR (a.created_at = b.created_at AND a.id < b.id))`);
+        console.log('One reaction per person: removed ' + r.rowCount + ' extra');
+        return 'removed ' + r.rowCount;
+    });
     await runOnce('2026-12-03-style-ids', async (c) => {
         const r = await c.query('SELECT id, products FROM developments');
         let n = 0;
