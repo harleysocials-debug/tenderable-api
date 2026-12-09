@@ -1462,6 +1462,7 @@ app.put('/comp-shop-images/:id', async (req, res) => {
         const add = (col, val) => { fields.push(`${col}=$${idx++}`); values.push(val); };
         if(d.store !== undefined) add('store', d.store);
         if(d.category !== undefined) add('category', d.category);
+        if(d.department !== undefined) add('department', String(d.department || '').slice(0, 80));
         if(d.colour !== undefined) add('colour', d.colour);
         if(d.price !== undefined) add('price', d.price);
         if(d.fabric !== undefined) add('fabric', d.fabric);
@@ -1882,6 +1883,7 @@ async function ensureTables(){
         supplier VARCHAR(200), method VARCHAR(30), sent_by_id VARCHAR(100), sent_by_name VARCHAR(200),
         sent_at TIMESTAMP DEFAULT NOW())`).catch(e=>console.error('brief_sends table', e.message));
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_brief_sends_brief ON brief_sends(brief_id)`).catch(()=>{});
+    await pool.query('ALTER TABLE comp_shop_images ADD COLUMN IF NOT EXISTS department TEXT').catch(e=>console.error('comp dept col', e.message));
     // Private notes (one account each — only reachable with that account's signed token)
     await pool.query(`CREATE TABLE IF NOT EXISTS notes (
         id VARCHAR(40) PRIMARY KEY, user_id VARCHAR(100) NOT NULL, title TEXT DEFAULT '', body TEXT DEFAULT '',
