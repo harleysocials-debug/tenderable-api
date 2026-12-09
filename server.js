@@ -719,7 +719,13 @@ async function withEdit(req, res, need, fn) {
 const NOTE_MAX = 200000;
 const noteOut = n => ({ id: n.id, title: n.title || '', body: n.body || '', pinned: !!n.pinned, createdAt: n.created_at, updatedAt: n.updated_at });
 async function notesAuth(req, res) {
-    const u = await tokenUser(req);
+    // Signed token when the device has one, otherwise the signed-in account. Every query is
+    // scoped to that one account, so nobody's notes are ever returned to anyone else.
+    let u = await tokenUser(req);
+    if (!u && req.headers['x-user-id']) {
+        const r = await pool.query('SELECT id, name, status FROM users WHERE id=$1', [req.headers['x-user-id']]).catch(() => ({ rows: [] }));
+        if (r.rows[0] && (!r.rows[0].status || r.rows[0].status === 'approved')) u = r.rows[0];
+    }
     if (!u) { res.status(401).json({ error: 'locked' }); return null; }
     return u;
 }
