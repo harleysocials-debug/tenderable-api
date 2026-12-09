@@ -11,6 +11,27 @@ const ADMIN_NAMES = ['harley killingsworth', 'adam nicholls'];
 const isAdminName = n => ADMIN_NAMES.includes(String(n || '').trim().toLowerCase());
 // Brand access: users.brands is a JSON list of brand names, or NULL for "all brands".
 const brandSquash = b => String(b || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const crypto = require('crypto');
+// ── PRIVATE SESSION TOKEN ───────────────────────────────────────────────────
+// Issued only on a correct PIN. Signed with a server secret and tied to the
+// account's current PIN, so changing the PIN signs out every device. Used for
+// anything private to one account (Notes) — the X-User-* headers are not trusted there.
+const TOKEN_SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('tenderable-notes:' + (process.env.DATABASE_URL || 'dev')).digest('hex');
+function makeToken(user) {
+    const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(user.id + '|' + user.pin_hash).digest('base64url');
+    return Buffer.from(String(user.id)).toString('base64url') + '.' + sig;
+}
+async function tokenUser(req) {
+    const m = String(req.headers['authorization'] || '').match(/^Bearer ([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/);
+    if (!m) return null;
+    let id; try { id = Buffer.from(m[1], 'base64url').toString(); } catch (e) { return null; }
+    const r = await pool.query("SELECT id, name, pin_hash, status FROM users WHERE id=$1", [id]).catch(() => ({ rows: [] }));
+    const u = r.rows[0]; if (!u || u.status !== 'approved' && u.status) return null;
+    const want = crypto.createHmac('sha256', TOKEN_SECRET).update(u.id + '|' + u.pin_hash).digest();
+    let got; try { got = Buffer.from(m[2], 'base64url'); } catch (e) { return null; }
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+    return u;
+}
 async function userAccess(req) {
     const id = req.headers['x-user-id'];
     if (!id) return { all: true };
@@ -325,7 +346,8 @@ app.post('/auth/login', async (req, res) => {
             categories: user.categories || [],
             isAdmin: isAdmin,
             brands: Array.isArray(user.brands) && !isAdmin ? user.brands : null,
-            status: user.status
+            status: user.status,
+            token: makeToken(user)
         });
     } catch (err) {
         console.error('Login error:', err);
@@ -693,6 +715,66 @@ async function withEdit(req, res, need, fn) {
     } catch (err) { await c.query('ROLLBACK').catch(() => {}); console.error('edit', err); res.status(500).json({ error: 'Server error' }); }
     finally { c.release(); }
 }
+// ── NOTES — strictly private: each account only ever reads/writes its own ──
+const NOTE_MAX = 200000;
+const noteOut = n => ({ id: n.id, title: n.title || '', body: n.body || '', pinned: !!n.pinned, createdAt: n.created_at, updatedAt: n.updated_at });
+async function notesAuth(req, res) {
+    const u = await tokenUser(req);
+    if (!u) { res.status(401).json({ error: 'locked' }); return null; }
+    return u;
+}
+app.get('/notes', async (req, res) => {
+    try {
+        const u = await notesAuth(req, res); if (!u) return;
+        const r = await pool.query('SELECT * FROM notes WHERE user_id=$1 AND deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC', [u.id]);
+        res.json({ notes: r.rows.map(noteOut) });
+    } catch (err) { console.error('notes list', err); res.status(500).json({ error: 'Server error' }); }
+});
+app.post('/notes', async (req, res) => {
+    try {
+        const u = await notesAuth(req, res); if (!u) return;
+        const d = req.body || {};
+        const id = 'note-' + crypto.randomBytes(9).toString('base64url');
+        const r = await pool.query('INSERT INTO notes (id, user_id, title, body, pinned) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+            [id, u.id, String(d.title || '').slice(0, 300), String(d.body || '').slice(0, NOTE_MAX), !!d.pinned]);
+        res.json({ note: noteOut(r.rows[0]) });
+    } catch (err) { console.error('note create', err); res.status(500).json({ error: 'Server error' }); }
+});
+app.put('/notes/:id', async (req, res) => {
+    try {
+        const u = await notesAuth(req, res); if (!u) return;
+        const d = req.body || {}, sets = [], vals = [req.params.id, u.id];
+        if (d.title !== undefined) { vals.push(String(d.title || '').slice(0, 300)); sets.push('title=$' + vals.length); }
+        if (d.body !== undefined) { vals.push(String(d.body || '').slice(0, NOTE_MAX)); sets.push('body=$' + vals.length); }
+        if (d.pinned !== undefined) { vals.push(!!d.pinned); sets.push('pinned=$' + vals.length); }
+        if (d.restore === true) sets.push('deleted_at=NULL');
+        const touch = d.title !== undefined || d.body !== undefined;
+        if (!sets.length) return res.status(400).json({ error: 'Nothing to change' });
+        const r = await pool.query('UPDATE notes SET ' + sets.join(', ') + (touch ? ', updated_at=NOW()' : '') + ' WHERE id=$1 AND user_id=$2 RETURNING *', vals);
+        if (!r.rows[0]) return res.status(404).json({ error: 'Note not found' });
+        res.json({ note: noteOut(r.rows[0]) });
+    } catch (err) { console.error('note save', err); res.status(500).json({ error: 'Server error' }); }
+});
+app.delete('/notes/:id', async (req, res) => {
+    try {
+        const u = await notesAuth(req, res); if (!u) return;
+        const r = await pool.query('UPDATE notes SET deleted_at=NOW() WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL', [req.params.id, u.id]);
+        if (!r.rowCount) return res.status(404).json({ error: 'Note not found' });
+        res.json({ success: true });
+    } catch (err) { console.error('note delete', err); res.status(500).json({ error: 'Server error' }); }
+});
+// Unlock notes on a device that signed in before tokens existed: check the PIN, issue a token
+app.post('/notes/unlock', async (req, res) => {
+    try {
+        const id = req.headers['x-user-id'], pin = String((req.body || {}).pin || '');
+        if (!id || !pin) return res.status(400).json({ error: 'Enter your PIN' });
+        const r = await pool.query('SELECT * FROM users WHERE id=$1', [id]);
+        const u = r.rows[0];
+        if (!u || (u.status && u.status !== 'approved') || !(await bcrypt.compare(pin, u.pin_hash))) return res.status(401).json({ error: 'That PIN didn’t match' });
+        res.json({ token: makeToken(u) });
+    } catch (err) { console.error('notes unlock', err); res.status(500).json({ error: 'Server error' }); }
+});
+
 app.get('/edits', async (req, res) => {
     try {
         const uid = req.headers['x-user-id']; if (!uid) return res.json({ edits: [] });
@@ -1794,6 +1876,12 @@ async function ensureTables(){
         supplier VARCHAR(200), method VARCHAR(30), sent_by_id VARCHAR(100), sent_by_name VARCHAR(200),
         sent_at TIMESTAMP DEFAULT NOW())`).catch(e=>console.error('brief_sends table', e.message));
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_brief_sends_brief ON brief_sends(brief_id)`).catch(()=>{});
+    // Private notes (one account each — only reachable with that account's signed token)
+    await pool.query(`CREATE TABLE IF NOT EXISTS notes (
+        id VARCHAR(40) PRIMARY KEY, user_id VARCHAR(100) NOT NULL, title TEXT DEFAULT '', body TEXT DEFAULT '',
+        pinned BOOLEAN DEFAULT FALSE, created_at TIMESTAMP DEFAULT NOW(), updated_at TIMESTAMP DEFAULT NOW(), deleted_at TIMESTAMP)`).catch(e=>console.error('notes table', e.message));
+    await pool.query('CREATE INDEX IF NOT EXISTS notes_user ON notes (user_id, deleted_at)').catch(() => {});
+    await pool.query("DELETE FROM notes WHERE deleted_at < NOW() - INTERVAL '30 days'").catch(() => {});
     // Emoji reactions on styles (one row per person per emoji per style)
     await pool.query(`CREATE TABLE IF NOT EXISTS style_reactions (
         id SERIAL PRIMARY KEY, dev_id VARCHAR(60) NOT NULL, style_key TEXT NOT NULL, emoji VARCHAR(16) NOT NULL,
